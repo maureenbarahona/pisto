@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CATEGORIES,
   TRANSACTION_TYPES,
   extractLast4Digits,
 } from '../../../public/js/domain/models.js';
@@ -32,7 +33,10 @@ import {
   parseBankStatementTextData,
   parseStatementHeaderAccountData,
   parseStatementTransactions,
+  parseBacCreditCardStructuredStatement,
   detectActiveStatementCurrency,
+  detectStatementAccountNature,
+  classifyMovementDebitOrCredit,
   normalizeBankStatementDate,
 } from './bankParsers.js';
 import {
@@ -75,16 +79,110 @@ export const SUPPORTED_SMART_SCAN_MIMES = Object.freeze([
   'image/jpg',
   'image/webp',
   'application/pdf',
+  'text/csv',
+  'text/plain',
+  'application/vnd.ms-excel',
 ]);
 
 /**
  * Diccionario de categorías sugeridas legibles (`categoriaSugerida`) y su `categoryId` interno.
+ * Incluye categorías bancarias/fiscales especializadas que se sugieren para crear y asociar
+ * automáticamente si aún no existen en el espacio del usuario.
  */
 export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
+  {
+    categoryId: 'comisiones_bancarias',
+    categoriaSugerida: 'Comisiones Bancarias',
+    type: 'expense',
+    color: '#f97316',
+    icon: 'receipt',
+    defaultBudget: 50,
+    keywords: [
+      'comision trnsf',
+      'comision transf',
+      'comision bancaria',
+      'comision por transferencia',
+      'comision ach',
+      'comision',
+      'cargo por servicio',
+      'mantenimiento de cuenta',
+      'recargo bancario',
+      'membresia anual',
+      'valor de tarjeta',
+      'cuota de manejo',
+      'fee bancario',
+    ],
+  },
+  {
+    categoryId: 'impuestos',
+    categoriaSugerida: 'Impuestos',
+    type: 'expense',
+    color: '#ef4444',
+    icon: 'percent',
+    defaultBudget: 100,
+    keywords: [
+      'cobro itbms',
+      'itbms',
+      'impuesto',
+      'impuestos',
+      'cobro isv',
+      'pago de impuestos',
+      'tasa de seguridad',
+      'tasa municipal',
+      'retencion fiscal',
+    ],
+  },
+  {
+    categoryId: 'seguros',
+    categoriaSugerida: 'Seguros',
+    type: 'expense',
+    color: '#6366f1',
+    icon: 'shield',
+    defaultBudget: 150,
+    keywords: [
+      'seguro de deuda',
+      'seguro de vida',
+      'seguro medico',
+      'seguro vehicular',
+      'seguros crefisa',
+      'asistencia funeraria',
+      'poliza de seguro',
+      'aseguradora',
+      'ficohsa seguros',
+      'mapfre',
+      'assa',
+      'seguros',
+    ],
+  },
+  {
+    categoryId: 'transferencias_bancarias',
+    categoriaSugerida: 'Transferencias Bancarias',
+    type: 'expense',
+    color: '#0ea5e9',
+    icon: 'transfer',
+    defaultBudget: 500,
+    keywords: [
+      'debito tranf',
+      'debito transf',
+      'tranf gff',
+      'trnsf gff',
+      'transferencia enviada',
+      'transferencia ach',
+      'transferencia bancaria',
+      'transferencia a terceros',
+      'envio ach',
+      'giro bancario',
+      'retiro atm',
+      'retiro cajero',
+    ],
+  },
   {
     categoryId: 'groceries',
     categoriaSugerida: 'Supermercado',
     type: 'expense',
+    color: '#10b981',
+    icon: 'cart',
+    defaultBudget: 450,
     keywords: [
       'la colonia',
       'supermercados la colonia',
@@ -99,6 +197,9 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
       'el colonial',
       'la antorcha',
       'supermercado',
+      'super mercado',
+      'mas por menos',
+      'super diprova',
       'minimarket',
       'mercadito',
       'abarroteria',
@@ -113,6 +214,7 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
       'enee',
       'eeh',
       'sanaa',
+      'umaps',
       'aguas de san pedro',
       'aguas de choloma',
       'tigo',
@@ -216,6 +318,13 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
       'matambritas',
       'la cumbre',
       'el patio',
+      'pollolandia',
+      'rincon de la monta',
+      'torobravo',
+      'taberna artesanal',
+      'bread lab',
+      'max china',
+      'mextaco',
     ],
   },
   {
@@ -276,6 +385,12 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
       'amazon',
       'shein',
       'temu',
+      'indufesa',
+      'decodiseno',
+      'sycom',
+      'lc makeup',
+      'almacen el centro',
+      'polaris',
       'compras',
     ],
   },
@@ -285,6 +400,7 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
     type: 'expense',
     keywords: [
       'unah',
+      'fundaunah',
       'unitec',
       'ceutec',
       'uth',
@@ -322,6 +438,10 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
       'max',
       'prime video',
       'youtube',
+      'google *youtubepremium',
+      'google *google one',
+      'google *cloud',
+      'disney plus',
       'playstation',
       'xbox',
       'steam',
@@ -333,21 +453,62 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
     ],
   },
   {
+    categoryId: 'pago_proveedores',
+    categoriaSugerida: 'Pago de Proveedores',
+    type: 'income',
+    color: '#10b981',
+    icon: 'briefcase',
+    defaultBudget: 0,
+    keywords: [
+      'pago proveedores',
+      'credito pago proveedores',
+      'bnkel',
+      'cobro a clientes',
+      'pago de clientes',
+      'cobro factura',
+      'facturacion',
+    ],
+  },
+  {
+    categoryId: 'transferencias_recibidas',
+    categoriaSugerida: 'Transferencias Recibidas',
+    type: 'income',
+    color: '#14b8a6',
+    icon: 'trending',
+    defaultBudget: 0,
+    keywords: [
+      'transferencia recibida',
+      'ach recibido',
+      'ach recibida',
+      'remesa recibida',
+      'remesa',
+    ],
+  },
+  {
     categoryId: 'freelance',
     categoriaSugerida: 'Freelance',
     type: 'income',
+    color: '#06b6d4',
+    icon: 'laptop',
+    defaultBudget: 0,
     keywords: ['freelance', 'honorarios', 'consultoria', 'servicios profesionales'],
   },
   {
     categoryId: 'investments',
     categoriaSugerida: 'Inversiones',
     type: 'income',
+    color: '#8b5cf6',
+    icon: 'trending',
+    defaultBudget: 0,
     keywords: ['intereses ganados', 'dividendos', 'rendimiento', 'inversiones', 'inversion'],
   },
   {
     categoryId: 'salary',
     categoriaSugerida: 'Salario',
     type: 'income',
+    color: '#10b981',
+    icon: 'briefcase',
+    defaultBudget: 0,
     keywords: [
       'salario',
       'planilla',
@@ -357,14 +518,17 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
       'deposito',
       'abono',
       'credito',
-      'transferencia recibida',
-      'ach recibido',
-      'ach recibida',
     ],
   },
 ]);
 
 const CATEGORY_ID_TO_LABEL = Object.freeze({
+  comisiones_bancarias: 'Comisiones Bancarias',
+  impuestos: 'Impuestos',
+  seguros: 'Seguros',
+  transferencias_bancarias: 'Transferencias Bancarias',
+  pago_proveedores: 'Pago de Proveedores',
+  transferencias_recibidas: 'Transferencias Recibidas',
   groceries: 'Supermercado',
   utilities: 'Servicios Públicos',
   transport: 'Combustible',
@@ -381,17 +545,78 @@ const CATEGORY_ID_TO_LABEL = Object.freeze({
   gifts: 'Otros Ingresos',
 });
 
+function normalizeCategoryCompareStr(str = '') {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildSuggestedCategorySlug(name = '', type = TRANSACTION_TYPES.EXPENSE) {
+  const slug = normalizeCategoryCompareStr(name)
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return slug || (type === TRANSACTION_TYPES.INCOME ? 'ingreso_personalizado' : 'gasto_personalizado');
+}
+
+/**
+ * Busca si una categoría ya existe en el catálogo del workspace (`categories`)
+ * por ID exacto o por nombre normalizado y tipo.
+ *
+ * @param {Array<object>} categories
+ * @param {string} categoryId
+ * @param {string} categoryName
+ * @param {'income'|'expense'} txType
+ * @returns {object|null}
+ */
+export function findExistingWorkspaceCategory(
+  categories = [],
+  categoryId = '',
+  categoryName = '',
+  txType = TRANSACTION_TYPES.EXPENSE
+) {
+  const list =
+    Array.isArray(categories) && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+  const normName = normalizeCategoryCompareStr(categoryName);
+  const cleanId = String(categoryId || '').trim();
+
+  if (cleanId) {
+    const byIdAndType = list.find((c) => c && c.id === cleanId && c.type === txType);
+    if (byIdAndType) return byIdAndType;
+    const byIdAny = list.find((c) => c && c.id === cleanId);
+    if (byIdAny && (!txType || byIdAny.type === txType)) return byIdAny;
+  }
+
+  if (normName) {
+    const byNameAndType = list.find(
+      (c) => c && c.name && c.type === txType && normalizeCategoryCompareStr(c.name) === normName
+    );
+    if (byNameAndType) return byNameAndType;
+  }
+
+  return null;
+}
+
 /**
  * Infiere la categoría más pertinente (`categoriaSugerida` y `categoryId`) según el comercio
- * o concepto extraído del documento (ej. "Supermercado", "Servicios Públicos", "Combustible",
- * "Restaurantes", "Salario", etc.).
+ * o concepto extraído del documento e indica si la categoría ya existe en el espacio del usuario
+ * (`categoryExists`) o si debe sugerirse crearla y asociarla (`needsCreation` + `suggestedNewCategory`).
  *
  * @param {string} [comercio='']
  * @param {string} [rawText='']
  * @param {'income'|'expense'} [tipoTransaccion='expense']
  * @param {Array<object>} [categories=[]]
  * @param {string} [explicitSuggestedCategory='']
- * @returns {{ categoryId: string, categoriaSugerida: string }}
+ * @returns {{
+ *   categoryId: string,
+ *   categoriaSugerida: string,
+ *   categoryExists: boolean,
+ *   needsCreation: boolean,
+ *   suggestedNewCategory: { id: string, name: string, type: 'income'|'expense', color: string, icon: string, defaultBudget: number } | null
+ * }}
  */
 export function inferSmartScanCategory(
   comercio = '',
@@ -400,15 +625,65 @@ export function inferSmartScanCategory(
   categories = [],
   explicitSuggestedCategory = ''
 ) {
-  const normalizeStr = (s) =>
-    String(s || '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .trim();
+  const normalizeStr = normalizeCategoryCompareStr;
+  const effectiveCategories =
+    Array.isArray(categories) && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+  const resolvedType =
+    tipoTransaccion === TRANSACTION_TYPES.INCOME
+      ? TRANSACTION_TYPES.INCOME
+      : TRANSACTION_TYPES.EXPENSE;
 
+  const buildResolution = ({ id, name, type, color, icon, defaultBudget }) => {
+    const targetType = type === TRANSACTION_TYPES.INCOME ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
+    const existing = findExistingWorkspaceCategory(effectiveCategories, id, name, targetType);
+    if (existing) {
+      return {
+        categoryId: existing.id,
+        categoriaSugerida: name || existing.name,
+        categoryExists: true,
+        needsCreation: false,
+        suggestedNewCategory: null,
+      };
+    }
+
+    const cleanName = String(name || 'Otros').trim().slice(0, 40);
+    const cleanId = String(id || buildSuggestedCategorySlug(cleanName, targetType)).trim();
+    return {
+      categoryId: cleanId,
+      categoriaSugerida: cleanName,
+      categoryExists: false,
+      needsCreation: true,
+      suggestedNewCategory: {
+        id: cleanId,
+        name: cleanName,
+        type: targetType,
+        color: color || (targetType === TRANSACTION_TYPES.INCOME ? '#10b981' : '#f97316'),
+        icon: icon || (targetType === TRANSACTION_TYPES.INCOME ? 'briefcase' : 'bag'),
+        defaultBudget:
+          targetType === TRANSACTION_TYPES.EXPENSE ? Number(defaultBudget || 0) : 0,
+      },
+    };
+  };
+
+  // 0. Evaluar categoría explícitamente sugerida (ej. por Gemini AI o el usuario)
   const normalizedExplicit = normalizeStr(explicitSuggestedCategory);
   if (normalizedExplicit) {
+    const existingExplicit = findExistingWorkspaceCategory(
+      effectiveCategories,
+      '',
+      explicitSuggestedCategory,
+      resolvedType
+    );
+    if (existingExplicit) {
+      return {
+        categoryId: existingExplicit.id,
+        categoriaSugerida: existingExplicit.name,
+        categoryExists: true,
+        needsCreation: false,
+        suggestedNewCategory: null,
+      };
+    }
+
     const matchedByExplicitRule = SMART_SCAN_CATEGORY_RULES.find(
       (r) =>
         normalizeStr(r.categoriaSugerida) === normalizedExplicit ||
@@ -416,68 +691,250 @@ export function inferSmartScanCategory(
         r.keywords.some((kw) => normalizedExplicit.includes(kw))
     );
     if (matchedByExplicitRule) {
-      return {
-        categoryId: matchedByExplicitRule.categoryId,
-        categoriaSugerida: matchedByExplicitRule.categoriaSugerida,
-      };
+      return buildResolution({
+        id: matchedByExplicitRule.categoryId,
+        name: matchedByExplicitRule.categoriaSugerida,
+        type: matchedByExplicitRule.type || resolvedType,
+        color: matchedByExplicitRule.color,
+        icon: matchedByExplicitRule.icon,
+        defaultBudget: matchedByExplicitRule.defaultBudget,
+      });
     }
+
+    // Categoría personalizada sugerida que aún no existe en el catálogo del usuario
+    return buildResolution({
+      id: buildSuggestedCategorySlug(explicitSuggestedCategory, resolvedType),
+      name: String(explicitSuggestedCategory).trim(),
+      type: resolvedType,
+    });
   }
 
-  const combined = `${normalizeStr(comercio)} ${normalizeStr(rawText)}`.trim();
-
-  // 1. Buscar primero en el nombre del comercio/concepto directo
   const normMerchant = normalizeStr(comercio);
-  for (const rule of SMART_SCAN_CATEGORY_RULES) {
+  const combined = `${normMerchant} ${normalizeStr(rawText)}`.trim();
+
+  const sameTypeRules = SMART_SCAN_CATEGORY_RULES.filter((r) => r.type === resolvedType);
+  const otherTypeRules = SMART_SCAN_CATEGORY_RULES.filter((r) => r.type !== resolvedType);
+
+  // 1. Buscar primero en categorías personalizadas del usuario del mismo tipo por nombre del comercio
+  if (Array.isArray(categories) && categories.length > 0 && normMerchant) {
+    const directUserCat = categories.find(
+      (c) =>
+        c &&
+        c.name &&
+        c.type === resolvedType &&
+        normMerchant.includes(normalizeStr(c.name))
+    );
+    if (directUserCat) {
+      return {
+        categoryId: directUserCat.id,
+        categoriaSugerida: directUserCat.name,
+        categoryExists: true,
+        needsCreation: false,
+        suggestedNewCategory: null,
+      };
+    }
+  }
+
+  // 2. Buscar en reglas del mismo tipo sobre el nombre del comercio/concepto directo
+  for (const rule of sameTypeRules) {
     if (rule.keywords.some((kw) => normMerchant.includes(kw))) {
-      return {
-        categoryId: rule.categoryId,
-        categoriaSugerida: rule.categoriaSugerida,
-      };
+      return buildResolution({
+        id: rule.categoryId,
+        name: rule.categoriaSugerida,
+        type: rule.type,
+        color: rule.color,
+        icon: rule.icon,
+        defaultBudget: rule.defaultBudget,
+      });
     }
   }
 
-  // 2. Buscar en el texto completo del documento
-  for (const rule of SMART_SCAN_CATEGORY_RULES) {
+  // 3. Buscar en reglas de cualquier tipo sobre el nombre del comercio (ej. si el documento aún no definió tipo)
+  for (const rule of otherTypeRules) {
+    if (rule.keywords.some((kw) => normMerchant.includes(kw))) {
+      return buildResolution({
+        id: rule.categoryId,
+        name: rule.categoriaSugerida,
+        type: resolvedType,
+        color: rule.color,
+        icon: rule.icon,
+        defaultBudget: rule.defaultBudget,
+      });
+    }
+  }
+
+  // 4. Buscar en reglas del mismo tipo sobre el texto completo del documento
+  for (const rule of sameTypeRules) {
     if (rule.keywords.some((kw) => combined.includes(kw))) {
-      return {
-        categoryId: rule.categoryId,
-        categoriaSugerida: rule.categoriaSugerida,
-      };
+      return buildResolution({
+        id: rule.categoryId,
+        name: rule.categoriaSugerida,
+        type: rule.type,
+        color: rule.color,
+        icon: rule.icon,
+        defaultBudget: rule.defaultBudget,
+      });
     }
   }
 
-  // 3. Buscar coincidencia en categorías personalizadas del usuario si existen
+  // 5. Buscar coincidencia en categorías personalizadas del usuario en el texto completo
   if (Array.isArray(categories) && categories.length > 0) {
     const userCat = categories.find(
       (c) =>
         c &&
         c.name &&
-        (normMerchant.includes(normalizeStr(c.name)) ||
-          combined.includes(normalizeStr(c.name)))
+        c.type === resolvedType &&
+        combined.includes(normalizeStr(c.name))
     );
     if (userCat) {
       return {
         categoryId: userCat.id,
         categoriaSugerida: userCat.name,
+        categoryExists: true,
+        needsCreation: false,
+        suggestedNewCategory: null,
       };
     }
   }
 
-  // 4. Fallback según tipo de transacción (Ingreso -> Salario, Gasto -> Supermercado)
-  if (tipoTransaccion === TRANSACTION_TYPES.INCOME) {
-    const incomeCat = Array.isArray(categories)
-      ? categories.find((c) => c && c.type === TRANSACTION_TYPES.INCOME)
-      : null;
+  // 6. Fallback según tipo de transacción (Ingreso -> Salario, Gasto -> Supermercado)
+  if (resolvedType === TRANSACTION_TYPES.INCOME) {
+    const incomeCat = effectiveCategories.find((c) => c && c.type === TRANSACTION_TYPES.INCOME);
     return {
       categoryId: incomeCat?.id || 'salary',
       categoriaSugerida: incomeCat?.name || 'Salario',
+      categoryExists: Boolean(incomeCat),
+      needsCreation: !incomeCat,
+      suggestedNewCategory: incomeCat
+        ? null
+        : {
+            id: 'salary',
+            name: 'Salario',
+            type: TRANSACTION_TYPES.INCOME,
+            color: '#10b981',
+            icon: 'briefcase',
+            defaultBudget: 0,
+          },
     };
   }
 
+  const expenseFallback = effectiveCategories.find((c) => c && c.id === 'groceries') ||
+    effectiveCategories.find((c) => c && c.type === TRANSACTION_TYPES.EXPENSE);
   return {
-    categoryId: 'groceries',
-    categoriaSugerida: 'Supermercado',
+    categoryId: expenseFallback?.id || 'groceries',
+    categoriaSugerida: expenseFallback?.name || 'Supermercado',
+    categoryExists: Boolean(expenseFallback),
+    needsCreation: !expenseFallback,
+    suggestedNewCategory: expenseFallback
+      ? null
+      : {
+          id: 'groceries',
+          name: 'Supermercado',
+          type: TRANSACTION_TYPES.EXPENSE,
+          color: '#10b981',
+          icon: 'cart',
+          defaultBudget: 450,
+        },
   };
+}
+
+/**
+ * Recopila y deduplica todas las categorías sugeridas que aún no existen en el espacio financiero
+ * del usuario (tanto para un comprobante individual como para un Estado de Cuenta multi-movimiento).
+ *
+ * @param {Array<object>|object} rowsOrSingle
+ * @param {Array<object>} [existingCategories=[]]
+ * @returns {Array<{
+ *   id: string,
+ *   name: string,
+ *   type: 'income'|'expense',
+ *   color: string,
+ *   icon: string,
+ *   defaultBudget: number,
+ *   matchingRowCount: number,
+ *   sampleConcepts: Array<string>
+ * }>}
+ */
+export function findMissingSuggestedCategories(rowsOrSingle, existingCategories = []) {
+  const items = Array.isArray(rowsOrSingle)
+    ? rowsOrSingle.filter((r) => r && r.selected !== false)
+    : rowsOrSingle
+      ? [rowsOrSingle]
+      : [];
+
+  const catalog =
+    Array.isArray(existingCategories) && existingCategories.length > 0
+      ? existingCategories
+      : DEFAULT_CATEGORIES;
+
+  const missingMap = new Map();
+
+  for (const item of items) {
+    const txType =
+      item.tipo === TRANSACTION_TYPES.INCOME ||
+      item.type === TRANSACTION_TYPES.INCOME ||
+      item.tipoTransaccion === TRANSACTION_TYPES.INCOME
+        ? TRANSACTION_TYPES.INCOME
+        : TRANSACTION_TYPES.EXPENSE;
+    const concept = String(item.comercio || item.concept || item.merchant || '').trim();
+    const explicitSuggested = String(
+      item.suggestedNewCategory?.name || item.categoriaSugerida || item.suggestedCategory || ''
+    ).trim();
+
+    let candidate = item.suggestedNewCategory || null;
+    if (!candidate) {
+      const inferred = inferSmartScanCategory(
+        concept,
+        concept,
+        txType,
+        catalog,
+        explicitSuggested
+      );
+      if (inferred.needsCreation && inferred.suggestedNewCategory) {
+        candidate = inferred.suggestedNewCategory;
+      }
+    }
+
+    if (!candidate || !candidate.name) continue;
+
+    // Verificar en vivo contra el catálogo actual si ya fue creada
+    const alreadyExists = findExistingWorkspaceCategory(
+      catalog,
+      candidate.id,
+      candidate.name,
+      candidate.type || txType
+    );
+    if (alreadyExists) continue;
+
+    const dedupKey = `${candidate.type || txType}:${normalizeCategoryCompareStr(candidate.name)}`;
+    if (!missingMap.has(dedupKey)) {
+      missingMap.set(dedupKey, {
+        id: candidate.id || buildSuggestedCategorySlug(candidate.name, candidate.type || txType),
+        name: candidate.name,
+        type: candidate.type || txType,
+        color:
+          candidate.color ||
+          ((candidate.type || txType) === TRANSACTION_TYPES.INCOME ? '#10b981' : '#f97316'),
+        icon:
+          candidate.icon ||
+          ((candidate.type || txType) === TRANSACTION_TYPES.INCOME ? 'briefcase' : 'bag'),
+        defaultBudget:
+          (candidate.type || txType) === TRANSACTION_TYPES.EXPENSE
+            ? Number(candidate.defaultBudget || 0)
+            : 0,
+        matchingRowCount: 1,
+        sampleConcepts: concept ? [concept] : [],
+      });
+    } else {
+      const entry = missingMap.get(dedupKey);
+      entry.matchingRowCount += 1;
+      if (concept && !entry.sampleConcepts.includes(concept) && entry.sampleConcepts.length < 3) {
+        entry.sampleConcepts.push(concept);
+      }
+    }
+  }
+
+  return Array.from(missingMap.values());
 }
 
 /**
@@ -518,9 +975,16 @@ export const SMART_SCAN_GEMINI_JSON_SCHEMA = Object.freeze({
       type: 'STRING',
       description: 'Número de cuenta bancaria completo o últimos 4 dígitos de la tarjeta.',
     },
+    accountNature: {
+      type: 'STRING',
+      enum: ['debit', 'credit'],
+      description:
+        'Naturaleza de la cuenta del documento: debit (cuenta de débito, ahorro o cheques) o credit (tarjeta o línea de crédito).',
+    },
     suggestedCategory: {
       type: 'STRING',
-      description: 'Categoría sugerida según el comercio o concepto (ej. Supermercado, Servicios Públicos, Combustible, Restaurantes, Salario).',
+      description:
+        'Categoría sugerida según el comercio o concepto (ej. Supermercado, Servicios Públicos, Combustible, Comisiones Bancarias, Impuestos, Transferencias Bancarias, Pago de Proveedores, Salario).',
     },
     transactions: {
       type: 'ARRAY',
@@ -623,8 +1087,14 @@ export function detectBankAndAccountMetadata(rawText = '') {
 
   if (/\b(?:BAC|CREDOMATIC)\b/i.test(text)) bankName = 'BAC Credomatic';
   else if (/\bATL[AÁ]NTIDA\b/i.test(text)) bankName = 'Banco Atlántida';
-  else if (/\bFICOHSA\b/i.test(text)) bankName = 'Banco Ficohsa';
-  else if (/\b(?:BANPA[IÍ]S|BANCO\s+DEL\s+PA[IÍ]S)\b/i.test(text)) bankName = 'Banpaís';
+  else if (
+    /\bFICOHSA\b/i.test(text) ||
+    /ficohsa\.pa/i.test(text) ||
+    /\(507\)\s*380-2300/i.test(text) ||
+    /\b(?:TRANF|TRNSF)\s+GFF\b/i.test(text)
+  ) {
+    bankName = 'Banco Ficohsa';
+  } else if (/\b(?:BANPA[IÍ]S|BANCO\s+DEL\s+PA[IÍ]S)\b/i.test(text)) bankName = 'Banpaís';
   else if (/\bPROMERICA\b/i.test(text)) bankName = 'Banco Promerica';
   else if (/\bOCCIDENTE\b/i.test(text)) bankName = 'Banco de Occidente';
   else if (/\bDAVIVIENDA\b/i.test(text)) bankName = 'Banco Davivienda';
@@ -637,21 +1107,20 @@ export function detectBankAndAccountMetadata(rawText = '') {
     hasExplicitBank = false;
   }
 
-  const isCreditCard =
-    /\b(?:TARJETA\s+DE\s+CR[EÉ]DITO|VISA|MASTERCARD|AMEX|AMERICAN\s+EXPRESS|FECHA\s+DE\s+CORTE|PAGO\s+M[IÍ]NIMO|PAGO\s+DE\s+CONTADO)\b/i.test(
-      text
-    );
+  const nature = detectStatementAccountNature(text);
+  const isCreditCard = nature.accountNature === 'credit';
   const isChecking = /\b(?:CHEQUES|CUENTA\s+CORRIENTE)\b/i.test(text);
 
   return {
     bankName,
     hasExplicitBank,
+    accountNature: nature.accountNature,
     accountType: isCreditCard ? 'card' : 'bank',
     accountTypeLabel: isCreditCard
       ? 'Tarjeta de Crédito'
       : isChecking
         ? 'Cuenta de Cheques'
-        : 'Cuenta de Ahorro',
+        : nature.accountTypeLabel || 'Cuenta de Débito',
   };
 }
 
@@ -961,9 +1430,101 @@ export function evaluateLocalOcrCompleteness(
  */
 export function extractStatementTransactionsFromText(rawText = '', state = {}, options = {}) {
   const text = String(rawText || '');
-  const baseStmt = parseBankStatementText(text, state, options);
   const rows = [];
   const seenKeys = new Set();
+
+  const defaultCurrency =
+    typeof state === 'string' && (state === 'USD' || state === 'HNL')
+      ? state
+      : /\bMONEDA\s*:\s*(?:USD|D[OÓ]LARES)\b/i.test(text)
+        ? 'USD'
+        : detectActiveStatementCurrency(text);
+
+  const hasDebitCreditSaldosTable =
+    /\bD[EÉ]BITOS\b/i.test(text) &&
+    /\bCR[EÉ]DITOS\b/i.test(text) &&
+    /\bSALDOS?\b/i.test(text);
+
+  const categoriesCatalog = Array.isArray(state?.categories) ? state.categories : [];
+
+  // -1. Priorizar formatos estructurados BAC Credomatic (CSV, TXT con pipes, PDF Transacciones del periodo)
+  const bacStructured = parseBacCreditCardStructuredStatement(text);
+  if (bacStructured.matched && bacStructured.transactions.length > 0) {
+    for (const bpRow of bacStructured.transactions) {
+      const inferredRowCat = inferSmartScanCategory(
+        bpRow.comercio,
+        bpRow.comercio,
+        bpRow.tipo,
+        categoriesCatalog
+      );
+      rows.push({
+        id: `stmt_tx_${rows.length + 1}`,
+        selected: true,
+        fecha: bpRow.fecha,
+        date: bpRow.date,
+        time: bpRow.time || '12:00 AM',
+        comercio: bpRow.comercio,
+        concept: bpRow.concept,
+        monto: bpRow.monto,
+        amount: bpRow.amount,
+        moneda: bpRow.moneda || defaultCurrency,
+        currency: bpRow.currency || defaultCurrency,
+        movementType: bpRow.movementType,
+        tipo: bpRow.tipo,
+        type: bpRow.type,
+        categoryId: inferredRowCat.categoryId,
+        categoriaSugerida: inferredRowCat.categoriaSugerida,
+        categoryExists: inferredRowCat.categoryExists,
+        needsCreation: inferredRowCat.needsCreation,
+        suggestedNewCategory: inferredRowCat.suggestedNewCategory,
+        isDuplicate: false,
+      });
+    }
+    return rows;
+  }
+
+  // 0. Priorizar bankParsers.js cuando existe tabla Débitos/Créditos/Saldos (soporta OCR agrupado por columnas y validación matemática de saldos)
+  const bankParsedRows = parseStatementTransactions(text, defaultCurrency, options);
+  if (hasDebitCreditSaldosTable && bankParsedRows.length > 0) {
+    for (const bpRow of bankParsedRows) {
+      const bpKey = `${bpRow.fecha}|${bpRow.documentNumber || ''}|${bpRow.comercio.toUpperCase()}|${bpRow.monto}`;
+      if (seenKeys.has(bpKey)) continue;
+      seenKeys.add(bpKey);
+      const inferredRowCat = inferSmartScanCategory(
+        bpRow.comercio,
+        bpRow.comercio,
+        bpRow.tipo,
+        categoriesCatalog
+      );
+      rows.push({
+        id: `stmt_tx_${rows.length + 1}`,
+        selected: true,
+        fecha: bpRow.fecha,
+        date: bpRow.date,
+        time: bpRow.time || '12:00 AM',
+        documentNumber: bpRow.documentNumber || '',
+        comercio: bpRow.comercio,
+        concept: bpRow.concept,
+        monto: bpRow.monto,
+        amount: bpRow.amount,
+        balance: bpRow.balance ?? null,
+        moneda: bpRow.moneda || defaultCurrency,
+        currency: bpRow.currency || defaultCurrency,
+        movementType: bpRow.movementType || (bpRow.tipo === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit'),
+        tipo: bpRow.tipo,
+        type: bpRow.type,
+        categoryId: inferredRowCat.categoryId,
+        categoriaSugerida: inferredRowCat.categoriaSugerida,
+        categoryExists: inferredRowCat.categoryExists,
+        needsCreation: inferredRowCat.needsCreation,
+        suggestedNewCategory: inferredRowCat.suggestedNewCategory,
+        isDuplicate: false,
+      });
+    }
+    return rows;
+  }
+
+  const baseStmt = parseBankStatementText(text, state, options);
 
   // 1. Incluir filas detectadas por el parser estructurado de estados de cuenta
   for (const item of baseStmt.items || []) {
@@ -973,11 +1534,9 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
       .trim();
     const monto = sanitizeSmartScanAmount(item.amount);
     const moneda = item.currency === 'USD' ? 'USD' : 'HNL';
-    const isIncome =
-      /\b(?:DEP[OÓ]SITO|ABONO|CR[EÉ]DITO|TRANSFERENCIA\s+RECIBIDA|ACH\s+RECIBID[OA]|PLANILLA|N[OÓ]MINA|INTERESES\s+GANADOS)\b/i.test(
-        comercio
-      );
-    const tipo = isIncome ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
+    const movementType = classifyMovementDebitOrCredit({ concept: comercio });
+    const tipo =
+      movementType === 'credit' ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
     const key = `${fecha}|${comercio.toUpperCase()}|${monto}`;
     seenKeys.add(key);
     seenKeys.add(`${fecha}|${monto}`);
@@ -986,7 +1545,7 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
       comercio,
       comercio,
       tipo,
-      state?.categories || []
+      categoriesCatalog
     );
 
     rows.push({
@@ -1000,28 +1559,26 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
       amount: monto,
       moneda,
       currency: moneda,
+      movementType,
       tipo,
       type: tipo,
-      categoryId: item.categoryId || inferredCat.categoryId,
+      categoryId: inferredCat.categoryId || item.categoryId,
       categoriaSugerida:
+        inferredCat.categoriaSugerida ||
         item.categoriaSugerida ||
         CATEGORY_ID_TO_LABEL[item.categoryId] ||
-        inferredCat.categoriaSugerida,
+        'Supermercado',
+      categoryExists: inferredCat.categoryExists,
+      needsCreation: inferredCat.needsCreation,
+      suggestedNewCategory: inferredCat.suggestedNewCategory,
       isDuplicate: Boolean(item.isDuplicate),
     });
   }
 
   // 2. Parser flexible adicional para líneas de estados de cuenta bancarios (incluyendo créditos/ingresos y fechas ISO o DD/MM/YYYY)
   const defaultYear = options.fallbackYear || new Date().getFullYear();
-  const defaultCurrency =
-    typeof state === 'string' && (state === 'USD' || state === 'HNL')
-      ? state
-      : /\bMONEDA\s*:\s*(?:USD|D[OÓ]LARES)\b/i.test(text)
-        ? 'USD'
-        : detectActiveStatementCurrency(text);
 
   // Incluir filas detectadas por bankParsers.js (soporta montos con o sin coma de miles como 1620.42)
-  const bankParsedRows = parseStatementTransactions(text, defaultCurrency);
   for (const bpRow of bankParsedRows) {
     const bpKey = `${bpRow.fecha}|${bpRow.comercio.toUpperCase()}|${bpRow.monto}`;
     if (seenKeys.has(bpKey) || seenKeys.has(`${bpRow.fecha}|${bpRow.monto}`)) continue;
@@ -1031,7 +1588,7 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
       bpRow.comercio,
       bpRow.comercio,
       bpRow.tipo,
-      Array.isArray(state?.categories) ? state.categories : []
+      categoriesCatalog
     );
     rows.push({
       id: `stmt_tx_${rows.length + 1}`,
@@ -1039,16 +1596,22 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
       fecha: bpRow.fecha,
       date: bpRow.date,
       time: bpRow.time || '12:00 AM',
+      documentNumber: bpRow.documentNumber || '',
       comercio: bpRow.comercio,
       concept: bpRow.concept,
       monto: bpRow.monto,
       amount: bpRow.amount,
+      balance: bpRow.balance ?? null,
       moneda: bpRow.moneda || defaultCurrency,
       currency: bpRow.currency || defaultCurrency,
+      movementType: bpRow.movementType || (bpRow.tipo === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit'),
       tipo: bpRow.tipo,
       type: bpRow.type,
       categoryId: inferredRowCat.categoryId,
       categoriaSugerida: inferredRowCat.categoriaSugerida,
+      categoryExists: inferredRowCat.categoryExists,
+      needsCreation: inferredRowCat.needsCreation,
+      suggestedNewCategory: inferredRowCat.suggestedNewCategory,
       isDuplicate: false,
     });
   }
@@ -1154,22 +1717,18 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
           ? 'HNL'
           : defaultCurrency;
 
-    const isCredit =
-      signSuffix === 'CR' ||
-      signSuffix === 'CREDITO' ||
-      signSuffix === 'INGRESO' ||
-      signSuffix === '+' ||
-      String(rawAmt).trim().startsWith('+') ||
-      /\b(?:DEP[OÓ]SITO|ABONO|CR[EÉ]DITO|TRANSFERENCIA\s+RECIBIDA|ACH\s+RECIBID[OA]|PLANILLA|N[OÓ]MINA|PAGO\s+RECIBIDO|INTERESES)\b/i.test(
-        rawConcept
-      );
-
-    const tipo = isCredit ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
+    const movementType = classifyMovementDebitOrCredit({
+      concept: rawConcept,
+      rawAmount: rawAmt,
+      trailingSign: signSuffix,
+    });
+    const tipo =
+      movementType === 'credit' ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
     const inferredRowCat = inferSmartScanCategory(
       rawConcept,
       rawConcept,
       tipo,
-      state?.categories || []
+      categoriesCatalog
     );
 
     rows.push({
@@ -1183,10 +1742,14 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
       amount: monto,
       moneda,
       currency: moneda,
+      movementType,
       tipo,
       type: tipo,
       categoryId: inferredRowCat.categoryId,
       categoriaSugerida: inferredRowCat.categoriaSugerida,
+      categoryExists: inferredRowCat.categoryExists,
+      needsCreation: inferredRowCat.needsCreation,
+      suggestedNewCategory: inferredRowCat.suggestedNewCategory,
       isDuplicate: false,
     });
   }
@@ -2448,35 +3011,58 @@ export function parseSmartScanText(rawText = '', state = {}, options = {}) {
     ? extractStatementWithTemplate(rawText, matchedStmtTemplate)
     : null;
 
+  const parsedHeader = parseStatementHeaderAccountData(rawText);
   const bankMetadata = detectBankAndAccountMetadata(rawText);
   const detectedBank =
     matchedTemplate?.bankName ||
     parsedVoucher.detectedBank ||
+    (parsedHeader.bankName && parsedHeader.bankName !== 'Banco Local'
+      ? parsedHeader.bankName
+      : '') ||
     bankMetadata.bankName ||
     extractedStmt?.bankName ||
     'Banco Local';
-  const detectedAccountType =
-    extractedStmt?.accountInfo?.creditLimit > 0 ? 'card' : bankMetadata.accountType;
+  const accountNature =
+    extractedStmt?.accountInfo?.creditLimit > 0 || parsedHeader.creditLimit > 0
+      ? 'credit'
+      : parsedHeader.accountNature || bankMetadata.accountNature || 'debit';
+  const detectedAccountType = accountNature === 'credit' ? 'card' : 'bank';
   const detectedAccountTypeLabel =
     extractedStmt?.accountInfo?.accountName ||
     matchedTemplate?.learnedAccounts?.[0]?.accountType ||
+    parsedHeader.accountName ||
     bankMetadata.accountTypeLabel;
 
   const resolvedCuentaIdentificada =
-    cuentaIdentificada || extractedStmt?.accountInfo?.accountNumber || '';
+    cuentaIdentificada ||
+    parsedHeader.accountNumber ||
+    extractedStmt?.accountInfo?.accountNumber ||
+    '';
   const accountInfo = {
     accountName: extractedStmt?.accountInfo?.accountName || detectedAccountTypeLabel,
     accountNumber: resolvedCuentaIdentificada,
-    owner: extractedStmt?.accountInfo?.owner || '',
-    cutoffDate: extractedStmt?.accountInfo?.cutoffDate || '',
-    paymentDueDate: extractedStmt?.accountInfo?.paymentDueDate || '',
-    currency: extractedStmt?.accountInfo?.currency || moneda,
+    accountType: detectedAccountType,
+    accountNature,
+    owner: extractedStmt?.accountInfo?.owner || parsedHeader.owner || '',
+    cutoffDate: extractedStmt?.accountInfo?.cutoffDate || parsedHeader.cutoffDate || '',
+    paymentDueDate:
+      extractedStmt?.accountInfo?.paymentDueDate || parsedHeader.paymentDueDate || '',
+    issueDate: parsedHeader.issueDate || '',
+    periodStart: parsedHeader.periodStart || '',
+    periodEnd: parsedHeader.periodEnd || '',
+    initialBalance: parsedHeader.initialBalance || 0,
+    totalCredits: parsedHeader.totalCredits || 0,
+    totalDebits: parsedHeader.totalDebits || 0,
+    currency: extractedStmt?.accountInfo?.currency || parsedHeader.currency || moneda,
     currentBalance:
       extractedStmt?.accountInfo?.currentBalance > 0
         ? extractedStmt.accountInfo.currentBalance
-        : monto,
-    minimumPayment: extractedStmt?.accountInfo?.minimumPayment || 0,
-    creditLimit: extractedStmt?.accountInfo?.creditLimit || 0,
+        : parsedHeader.currentBalance > 0
+          ? parsedHeader.currentBalance
+          : monto,
+    minimumPayment:
+      extractedStmt?.accountInfo?.minimumPayment || parsedHeader.minimumPayment || 0,
+    creditLimit: extractedStmt?.accountInfo?.creditLimit || parsedHeader.creditLimit || 0,
   };
 
   if (
@@ -2577,6 +3163,20 @@ export function parseSmartScanText(rawText = '', state = {}, options = {}) {
 
   const isMultiRowStatement =
     tipoDocumento === SMART_SCAN_DOCUMENT_TYPES.BANK_STATEMENT || statementRows.length >= 2;
+  const movementType =
+    tipoTransaccion === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit';
+  const missingSuggestedCategories = findMissingSuggestedCategories(
+    isMultiRowStatement
+      ? statementRows
+      : {
+          comercio,
+          tipo: tipoTransaccion,
+          categoryId,
+          categoriaSugerida,
+          suggestedNewCategory: inferredCategory.suggestedNewCategory,
+        },
+    state?.categories || []
+  );
 
   return {
     fecha,
@@ -2590,11 +3190,17 @@ export function parseSmartScanText(rawText = '', state = {}, options = {}) {
     currency: moneda,
     tipoDocumento,
     documentType: tipoDocumento,
-    statementDocumentType: extractedStmt?.documentType || tipoDocumento,
+    statementDocumentType:
+      extractedStmt?.documentType || parsedHeader.statementDocumentType || tipoDocumento,
     tipoTransaccion,
+    movementType,
+    accountNature,
     cuentaIdentificada: resolvedCuentaIdentificada,
     accountNumber: resolvedCuentaIdentificada,
     accountInfo,
+    initialBalance: accountInfo.initialBalance,
+    totalCredits: accountInfo.totalCredits,
+    totalDebits: accountInfo.totalDebits,
     creditLimit: accountInfo.creditLimit,
     minimumPayment: accountInfo.minimumPayment,
     cutoffDate: accountInfo.cutoffDate,
@@ -2603,6 +3209,10 @@ export function parseSmartScanText(rawText = '', state = {}, options = {}) {
     categoryId,
     categoriaSugerida,
     suggestedCategory: categoriaSugerida,
+    categoryExists: inferredCategory.categoryExists,
+    needsCreation: inferredCategory.needsCreation,
+    suggestedNewCategory: inferredCategory.suggestedNewCategory,
+    missingSuggestedCategories,
     accountId: resolvedAccountId,
     accountMatch,
     accountExists: Boolean(accountMatch.matched),
@@ -2691,9 +3301,13 @@ async function mergeGeminiResultIntoParsed(parsed, geminiData, state = {}, optio
         currency: tx.moneda === 'USD' || tx.currency === 'USD' ? 'USD' : parsed.moneda,
         tipo: rowTipo,
         type: rowTipo,
+        movementType: rowTipo === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit',
         categoryId: tx.categoryId || rowCat.categoryId,
         categoriaSugerida:
           tx.categoriaSugerida || tx.suggestedCategory || rowCat.categoriaSugerida,
+        categoryExists: rowCat.categoryExists,
+        needsCreation: rowCat.needsCreation,
+        suggestedNewCategory: rowCat.suggestedNewCategory,
       };
     });
     parsed.statementTransactions = parsed.statementItems;
@@ -2739,10 +3353,21 @@ async function mergeGeminiResultIntoParsed(parsed, geminiData, state = {}, optio
     state?.categories || [],
     normalizedGemini.categoriaSugerida || normalizedGemini.suggestedCategory || ''
   );
+  if (geminiData?.accountNature === 'debit' || geminiData?.accountNature === 'credit') {
+    parsed.accountNature = geminiData.accountNature;
+    parsed.detectedAccountType = geminiData.accountNature === 'credit' ? 'card' : 'bank';
+  }
   parsed.categoryId = normalizedGemini.categoryId || reInferredCat.categoryId;
   parsed.categoriaSugerida =
     normalizedGemini.categoriaSugerida || reInferredCat.categoriaSugerida;
   parsed.suggestedCategory = parsed.categoriaSugerida;
+  parsed.categoryExists = reInferredCat.categoryExists;
+  parsed.needsCreation = reInferredCat.needsCreation;
+  parsed.suggestedNewCategory = reInferredCat.suggestedNewCategory;
+  parsed.missingSuggestedCategories = findMissingSuggestedCategories(
+    parsed.isMultiRowStatement ? parsed.statementItems : parsed,
+    state?.categories || []
+  );
 
   const dupCheck = detectSmartScanDuplicate(
     {

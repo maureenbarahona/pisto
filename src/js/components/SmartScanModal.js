@@ -5,6 +5,7 @@ import {
   extractLast4Digits,
   createTransaction,
   createAccount,
+  createCategory,
 } from '../../../public/js/domain/models.js';
 import { filterActiveAccounts } from '../../../public/js/services/accounts.js';
 import {
@@ -16,11 +17,14 @@ import {
   getTransactionTypeForDocument,
   detectBankAndAccountMetadata,
   inferSmartScanCategory,
+  findExistingWorkspaceCategory,
+  findMissingSuggestedCategories,
   matchAccountFromWorkspace,
   detectSmartScanDuplicate,
   encodeSmartScanFileToBase64,
   renderPdfFirstPageThumbnail,
   extractSmartScanDocument,
+  parseSmartScanText,
   extractStatementTransactionsFromText,
   learnStatementFormatTemplate,
 } from '../services/smartScanExtractor.js';
@@ -33,6 +37,8 @@ import {
   parseStatementHeaderAccountData,
   parseStatementTransactions,
   detectActiveStatementCurrency,
+  detectStatementAccountNature,
+  classifyMovementDebitOrCredit,
   normalizeBankStatementDate,
 } from '../services/bankParsers.js';
 import {
@@ -53,6 +59,8 @@ export {
   parseStatementHeaderAccountData,
   parseStatementTransactions,
   detectActiveStatementCurrency,
+  detectStatementAccountNature,
+  classifyMovementDebitOrCredit,
   normalizeBankStatementDate,
 };
 
@@ -68,6 +76,9 @@ export const SMART_SCAN_PROCESS_BUTTON_ID = 'btn-process-file';
 export const SMART_SCAN_PROCESS_BUTTON_LABEL = '⚡ Procesar y Evaluar Documento';
 export const SMART_SCAN_ANALYZING_PDF_LABEL = '⏳ Analizando PDF...';
 export const SMART_SCAN_TOAST_OVERLAY_ID = 'smart-scan-toast-overlay';
+export const ACCOUNT_NATURE_BADGE_ID = 'smart-scan-account-nature-badge';
+export const MISSING_CATEGORIES_BANNER_ID = 'smart-scan-missing-categories-banner';
+export const DEBIT_CREDIT_BREAKDOWN_ID = 'smart-scan-debit-credit-breakdown';
 
 export const DUPLICATE_RESOLUTION_ACTIONS = Object.freeze({
   OVERWRITE: 'overwrite',
@@ -141,16 +152,25 @@ export function abstractDocumentHeaderAccountData(extracted = {}, state = {}) {
   const creditLimit = sanitizeSmartScanAmount(
     extracted?.creditLimit ?? accountInfo?.creditLimit ?? parsedHeaderFromText?.creditLimit ?? 0
   );
+  const explicitNature =
+    extracted?.accountNature ||
+    accountInfo?.accountNature ||
+    parsedHeaderFromText?.accountNature ||
+    metadata.accountNature ||
+    '';
   const isCreditCard =
+    explicitNature === 'credit' ||
     creditLimit > 0 ||
     parsedHeaderFromText?.accountType === 'card' ||
     extracted?.detectedAccountType === 'card' ||
     accountInfo?.accountType === 'card' ||
-    /Tarjeta|PLATINUM|VISA|MASTERCARD|AMEX/i.test(
-      `${extracted?.statementDocumentType || ''} ${accountInfo?.accountName || ''} ${parsedHeaderFromText?.accountName || ''} ${extracted?.detectedAccountTypeLabel || ''}`
-    ) ||
+    (explicitNature !== 'debit' &&
+      /Tarjeta\s+de\s+Cr[eé]dito|MI\s+TARJETA\s+PLATINUM|PLATINUM|AMEX/i.test(
+        `${extracted?.statementDocumentType || ''} ${accountInfo?.accountName || ''} ${parsedHeaderFromText?.accountName || ''} ${extracted?.detectedAccountTypeLabel || ''}`
+      )) ||
     metadata.accountType === 'card';
 
+  const accountNature = isCreditCard ? 'credit' : 'debit';
   const accountType = isCreditCard ? 'card' : 'bank';
   const accountTypeLabel = String(
     accountInfo?.accountName ||
@@ -158,7 +178,7 @@ export function abstractDocumentHeaderAccountData(extracted = {}, state = {}) {
       extracted?.detectedAccountTypeLabel ||
       accountInfo?.accountTypeLabel ||
       metadata.accountTypeLabel ||
-      (isCreditCard ? 'Tarjeta de Crédito' : 'Cuenta de Ahorro')
+      (isCreditCard ? 'Tarjeta de Crédito' : 'Cuenta de Débito')
   ).trim();
 
   const activeAccounts =
@@ -208,7 +228,17 @@ export function abstractDocumentHeaderAccountData(extracted = {}, state = {}) {
     currency,
     moneda: currency,
     accountType,
+    accountNature,
     accountTypeLabel,
+    initialBalance: sanitizeSmartScanAmount(
+      extracted?.initialBalance ?? accountInfo?.initialBalance ?? parsedHeaderFromText?.initialBalance ?? 0
+    ),
+    totalCredits: sanitizeSmartScanAmount(
+      extracted?.totalCredits ?? accountInfo?.totalCredits ?? parsedHeaderFromText?.totalCredits ?? 0
+    ),
+    totalDebits: sanitizeSmartScanAmount(
+      extracted?.totalDebits ?? accountInfo?.totalDebits ?? parsedHeaderFromText?.totalDebits ?? 0
+    ),
     activeAccounts,
     matchedAccountId,
     matchedAccount: effectiveAccountMatch?.matchedAccount || null,
@@ -218,30 +248,19 @@ export function abstractDocumentHeaderAccountData(extracted = {}, state = {}) {
 
 /**
  * 3b) Abstrae el detalle del cuerpo del documento (Lista de Transacciones):
- * - Extrae fechas, conceptos/comercios, montos y tipos (Ingreso/Gasto).
- * - Genera filas normalizadas listas para poblar dinámicamente la tabla
- *   "Movimientos Extraídos del Estado de Cuenta".
+ * - Extrae fechas, conceptos/comercios, montos, naturaleza Débito/Crédito y categorías sugeridas.
+ * - Identifica qué categorías sugeridas aún no existen en el espacio financiero (`needsCreation`).
  *
  * @param {object} [extracted={}]
  * @param {object} [headerData={}]
- * @returns {Array<{
- *   id: string,
- *   selected: boolean,
- *   fecha: string,
- *   date: string,
- *   comercio: string,
- *   concept: string,
- *   monto: number,
- *   amount: number,
- *   moneda: 'HNL'|'USD',
- *   currency: 'HNL'|'USD',
- *   tipo: 'income'|'expense',
- *   type: 'income'|'expense',
- *   categoryId: string,
- *   categoriaSugerida: string
- * }>}
+ * @param {Array<object>} [existingCategories=[]]
+ * @returns {Array<object>}
  */
-export function abstractDocumentBodyTransactions(extracted = {}, headerData = {}) {
+export function abstractDocumentBodyTransactions(
+  extracted = {},
+  headerData = {},
+  existingCategories = []
+) {
   const defaultCurrency =
     headerData?.currency ||
     headerData?.moneda ||
@@ -252,6 +271,10 @@ export function abstractDocumentBodyTransactions(extracted = {}, headerData = {}
       extracted?.accountInfo?.cutoffDate ||
       new Date().toISOString().slice(0, 10)
   );
+  const categoriesCatalog =
+    Array.isArray(existingCategories) && existingCategories.length > 0
+      ? existingCategories
+      : DEFAULT_CATEGORIES;
 
   let rawRows = Array.isArray(extracted?.statementItems)
     ? extracted.statementItems
@@ -264,12 +287,19 @@ export function abstractDocumentBodyTransactions(extracted = {}, headerData = {}
   if (extracted?.rawText) {
     const parsedFromBankParser = parseStatementTransactions(
       String(extracted.rawText),
-      defaultCurrency
+      defaultCurrency,
+      {
+        initialBalance: headerData?.initialBalance || extracted?.initialBalance || 0,
+        columnHints: extracted?.columnHints,
+        accountNature: headerData?.accountNature || extracted?.accountNature || 'debit',
+      }
     );
     const parsedFromText =
       parsedFromBankParser.length > 0
         ? parsedFromBankParser
-        : extractStatementTransactionsFromText(String(extracted.rawText), defaultCurrency);
+        : extractStatementTransactionsFromText(String(extracted.rawText), {
+            categories: categoriesCatalog,
+          });
 
     const hasOnlyPlaceholderDefaultRow =
       rawRows.length === 1 &&
@@ -300,32 +330,67 @@ export function abstractDocumentBodyTransactions(extracted = {}, headerData = {}
     const monto = sanitizeSmartScanAmount(row.monto ?? row.amount ?? 0);
     const moneda =
       row.moneda === 'USD' || row.currency === 'USD' ? 'USD' : defaultCurrency;
-    const isIncome =
+    const explicitMovement =
+      row.movementType === 'credit' ||
       row.tipo === TRANSACTION_TYPES.INCOME ||
-      row.type === TRANSACTION_TYPES.INCOME ||
-      /cr[eé]dito|abono|dep[oó]sito|pago\s+gracias|su\s+pago/i.test(
-        `${row.tipo || ''} ${row.type || ''} ${comercio}`
-      );
-    const tipo = isIncome ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
+      row.type === TRANSACTION_TYPES.INCOME
+        ? 'credit'
+        : row.movementType === 'debit' ||
+            row.tipo === TRANSACTION_TYPES.EXPENSE ||
+            row.type === TRANSACTION_TYPES.EXPENSE
+          ? 'debit'
+          : classifyMovementDebitOrCredit({ concept: comercio });
+    const tipo =
+      explicitMovement === 'credit'
+        ? TRANSACTION_TYPES.INCOME
+        : TRANSACTION_TYPES.EXPENSE;
+
+    const inferredCat = inferSmartScanCategory(
+      comercio,
+      comercio,
+      tipo,
+      categoriesCatalog,
+      row.suggestedNewCategory?.name || row.categoriaSugerida || row.suggestedCategory || ''
+    );
+    const existingSelected = row.categoryId
+      ? findExistingWorkspaceCategory(categoriesCatalog, row.categoryId, '', tipo)
+      : null;
+
+    const resolvedCategoryId = existingSelected
+      ? existingSelected.id
+      : inferredCat.categoryId ||
+        row.categoryId ||
+        (tipo === TRANSACTION_TYPES.INCOME ? 'salary' : 'groceries');
+    const resolvedCategoriaSugerida = existingSelected
+      ? existingSelected.name
+      : inferredCat.categoriaSugerida ||
+        row.categoriaSugerida ||
+        (tipo === TRANSACTION_TYPES.INCOME ? 'Salario' : 'Supermercado');
+    const categoryExists = existingSelected ? true : inferredCat.categoryExists;
+    const needsCreation = existingSelected ? false : inferredCat.needsCreation;
+    const suggestedNewCategory = existingSelected ? null : inferredCat.suggestedNewCategory;
 
     return {
       id: row.id || `stmt_tx_${idx + 1}`,
       selected: row.selected !== false,
       fecha,
       date: fecha,
+      documentNumber: row.documentNumber || '',
       comercio,
       concept: comercio,
       monto,
       amount: monto,
+      balance: row.balance ?? null,
       moneda,
       currency: moneda,
+      movementType: explicitMovement,
       tipo,
       type: tipo,
-      categoryId:
-        row.categoryId || (tipo === TRANSACTION_TYPES.INCOME ? 'salary' : 'groceries'),
-      categoriaSugerida:
-        row.categoriaSugerida ||
-        (tipo === TRANSACTION_TYPES.INCOME ? 'Ingresos' : 'Supermercado'),
+      categoryId: resolvedCategoryId,
+      categoriaSugerida: resolvedCategoriaSugerida,
+      categoryExists,
+      needsCreation,
+      suggestedNewCategory,
     };
   });
 }
@@ -464,6 +529,195 @@ export function formatStatementFooterSummary(rows = [], currency = 'HNL') {
 }
 
 /**
+ * Genera el texto del distintivo de naturaleza de documento/cuenta: Débito vs. Crédito.
+ *
+ * @param {'debit'|'credit'} [accountNature='debit']
+ * @param {string} [accountTypeLabel='']
+ * @param {'debit'|'credit'} [movementType='debit']
+ * @param {boolean} [isStatementMode=false]
+ * @returns {string}
+ */
+export function formatAccountNatureBadgeText(
+  accountNature = 'debit',
+  accountTypeLabel = '',
+  movementType = 'debit',
+  isStatementMode = false
+) {
+  if (isStatementMode) {
+    if (accountNature === 'credit') {
+      const label = String(accountTypeLabel || 'Tarjeta de Crédito').trim();
+      return `💳 Estado de Cuenta de Crédito · ${label}`;
+    }
+    const label = String(accountTypeLabel || 'Cuenta de Débito').trim();
+    return `🏦 Estado de Cuenta de Débito · ${label}`;
+  }
+  if (movementType === 'credit') {
+    return '💰 Movimiento de Crédito (Ingreso)';
+  }
+  return '💸 Movimiento de Débito (Gasto)';
+}
+
+/**
+ * Calcula el desglose de Créditos (Ingresos) y Débitos (Gastos) para los movimientos seleccionados.
+ *
+ * @param {Array<object>} [rows=[]]
+ * @param {'HNL'|'USD'} [currency='HNL']
+ * @returns {{
+ *   creditsTotal: number,
+ *   creditsCount: number,
+ *   debitsTotal: number,
+ *   debitsCount: number,
+ *   label: string
+ * }}
+ */
+export function formatDebitCreditStatementSummary(rows = [], currency = 'HNL') {
+  const validRows = Array.isArray(rows)
+    ? rows.filter((r) => r && r.selected !== false)
+    : [];
+  let creditsTotal = 0;
+  let creditsCount = 0;
+  let debitsTotal = 0;
+  let debitsCount = 0;
+
+  for (const row of validRows) {
+    const amt = sanitizeSmartScanAmount(row.monto ?? row.amount ?? 0);
+    if (amt <= 0) continue;
+    const isCredit =
+      row.tipo === TRANSACTION_TYPES.INCOME ||
+      row.type === TRANSACTION_TYPES.INCOME ||
+      row.movementType === 'credit';
+    if (isCredit) {
+      creditsTotal = Money.add(creditsTotal, amt);
+      creditsCount += 1;
+    } else {
+      debitsTotal = Money.add(debitsTotal, amt);
+      debitsCount += 1;
+    }
+  }
+
+  const symbol = currency === 'USD' ? '$' : 'L';
+  return {
+    creditsTotal,
+    creditsCount,
+    debitsTotal,
+    debitsCount,
+    label: `Créditos (Ingresos): ${symbol} ${formatNumberWithCommas(creditsTotal)} (${creditsCount}) · Débitos (Gastos): ${symbol} ${formatNumberWithCommas(debitsTotal)} (${debitsCount})`,
+  };
+}
+
+/**
+ * Crea en el espacio financiero del usuario (`state.categories`, `state.budgets`, Firestore y storage)
+ * las categorías sugeridas que aún no existen y devuelve el mapa de asociación.
+ *
+ * @param {Array<{ id?: string, name: string, type?: 'income'|'expense', color?: string, icon?: string, defaultBudget?: number }>} suggestedCategories
+ * @param {object} [state={}]
+ * @param {{
+ *   firestoreDb?: any,
+ *   firestoreModule?: any,
+ *   workspaceId?: string,
+ *   storage?: Storage|null
+ * }} [options={}]
+ * @returns {Promise<{ createdCategories: Array<object>, categoryIdMap: Map<string, string> }>}
+ */
+export async function createAndAssociateSuggestedCategories(
+  suggestedCategories = [],
+  state = {},
+  options = {}
+) {
+  if (!Array.isArray(state.categories) || state.categories.length === 0) {
+    state.categories = DEFAULT_CATEGORIES.map((c) => ({ ...c }));
+  }
+  if (!state.budgets || typeof state.budgets !== 'object') {
+    state.budgets = {};
+  }
+
+  const createdCategories = [];
+  const categoryIdMap = new Map();
+
+  for (const item of Array.isArray(suggestedCategories) ? suggestedCategories : []) {
+    if (!item || !item.name) continue;
+    const txType =
+      item.type === TRANSACTION_TYPES.INCOME
+        ? TRANSACTION_TYPES.INCOME
+        : TRANSACTION_TYPES.EXPENSE;
+    const requestedId = String(item.id || '').trim();
+
+    const existing = findExistingWorkspaceCategory(
+      state.categories,
+      requestedId,
+      item.name,
+      txType
+    );
+    if (existing) {
+      if (requestedId) categoryIdMap.set(requestedId, existing.id);
+      categoryIdMap.set(item.name.toLowerCase(), existing.id);
+      continue;
+    }
+
+    // Evitar colisión de ID con una categoría existente de otro tipo
+    const idTaken = requestedId && state.categories.some((c) => c && c.id === requestedId);
+    const resolvedId = idTaken
+      ? `${requestedId}_${txType}`
+      : requestedId || undefined;
+
+    const newCat = createCategory({
+      id: resolvedId,
+      name: item.name,
+      type: txType,
+      color: item.color || (txType === TRANSACTION_TYPES.INCOME ? '#10b981' : '#f97316'),
+      icon: item.icon || (txType === TRANSACTION_TYPES.INCOME ? 'briefcase' : 'bag'),
+      defaultBudget: txType === TRANSACTION_TYPES.EXPENSE ? Number(item.defaultBudget || 0) : 0,
+    });
+
+    state.categories.push(newCat);
+    if (newCat.type === TRANSACTION_TYPES.EXPENSE && newCat.defaultBudget > 0) {
+      state.budgets[newCat.id] = newCat.defaultBudget;
+    }
+    createdCategories.push(newCat);
+    if (requestedId) categoryIdMap.set(requestedId, newCat.id);
+    categoryIdMap.set(newCat.id, newCat.id);
+    categoryIdMap.set(newCat.name.toLowerCase(), newCat.id);
+  }
+
+  const { firestoreDb = null, firestoreModule = null, workspaceId = '', storage = null } = options;
+  const resolvedWorkspaceId =
+    workspaceId || state?.activeWorkspaceId || state?.workspaceId || '';
+
+  if (createdCategories.length > 0 && firestoreDb && firestoreModule && resolvedWorkspaceId) {
+    try {
+      const { doc, setDoc } = firestoreModule;
+      if (typeof doc === 'function' && typeof setDoc === 'function') {
+        for (const cat of createdCategories) {
+          const catRef = doc(
+            firestoreDb,
+            'workspaces',
+            String(resolvedWorkspaceId),
+            'categories',
+            String(cat.id)
+          );
+          await setDoc(catRef, { ...cat, createdAt: new Date().toISOString() }, { merge: true });
+        }
+      }
+    } catch {
+      // Continuar en modo Local-First si Firestore no está disponible
+    }
+  }
+
+  if (createdCategories.length > 0 && storage && resolvedWorkspaceId) {
+    try {
+      storage.setItem(
+        `pisto_firestore_categories_ws_${resolvedWorkspaceId}`,
+        JSON.stringify(state.categories)
+      );
+    } catch {
+      // Ignorar errores de cuota de almacenamiento local
+    }
+  }
+
+  return { createdCategories, categoryIdMap };
+}
+
+/**
  * Renderiza la miniatura de una imagen (PNG, JPG, WEBP) o la primera página de un archivo `.pdf`
  * (usando `pdfjs-dist` sobre `<canvas>`) dentro del contenedor de vista previa compartido.
  *
@@ -555,21 +809,32 @@ export function formatSmartScanSubmitButtonLabel(isStatementMode, selectedCount 
 
 /**
  * Renderiza las filas HTML `<tr>` de la tabla visual interactiva para Estados de Cuenta.
- * Columnas: Checkbox [x] | Fecha | Concepto/Comercio | Monto | Tipo (Ingreso/Gasto) | Acción (🗑️ Eliminar)
+ * Columnas: Checkbox [x] | Fecha | Concepto/Comercio | Monto | Tipo (Ingreso/Gasto) | Categoría | Acción (🗑️ Eliminar)
  *
  * @param {Array<object>} rows
+ * @param {Array<object>} [categories=[]]
  * @returns {string}
  */
-export function renderStatementTransactionsRowsMarkup(rows = []) {
+export function renderStatementTransactionsRowsMarkup(rows = [], categories = []) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return `
       <tr class="smart-scan-empty-row">
-        <td colspan="6" style="text-align: center; padding: 1.25rem; color: var(--text-secondary);">
+        <td colspan="7" style="text-align: center; padding: 1.25rem; color: var(--text-secondary);">
           No hay movimientos en la lista. Puedes cambiar el tipo de documento o agregar movimientos.
         </td>
       </tr>
     `.trim();
   }
+
+  const catalog =
+    Array.isArray(categories) && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+
+  const escapeHtmlAttr = (val = '') =>
+    String(val || '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
 
   return rows
     .map((row, idx) => {
@@ -578,16 +843,44 @@ export function renderStatementTransactionsRowsMarkup(rows = []) {
         0,
         10
       );
-      const comercio = String(row.comercio || row.concept || '')
-        .replace(/"/g, '&quot;');
+      const comercio = escapeHtmlAttr(row.comercio || row.concept || '');
       const monto = sanitizeSmartScanAmount(row.monto ?? row.amount ?? 0);
       const tipo =
         row.tipo === TRANSACTION_TYPES.INCOME || row.type === TRANSACTION_TYPES.INCOME
           ? TRANSACTION_TYPES.INCOME
           : TRANSACTION_TYPES.EXPENSE;
 
+      const sameTypeCats = catalog.filter((c) => c && c.type === tipo);
+      const optionsList = sameTypeCats.length > 0 ? sameTypeCats : catalog;
+      const suggestedNew =
+        row.needsCreation && row.suggestedNewCategory ? row.suggestedNewCategory : null;
+      const suggestedStillMissing =
+        suggestedNew &&
+        !findExistingWorkspaceCategory(catalog, suggestedNew.id, suggestedNew.name, tipo);
+
+      const selectedCatId = String(row.categoryId || '').trim();
+      const catOptionsHtml = [];
+      if (suggestedStillMissing) {
+        const isSel =
+          !selectedCatId || selectedCatId === suggestedNew.id ? 'selected' : '';
+        catOptionsHtml.push(
+          `<option value="${escapeHtmlAttr(suggestedNew.id)}" data-suggested-new="true" ${isSel}>✨ Crear: ${escapeHtmlAttr(suggestedNew.name)}</option>`
+        );
+      }
+      for (const cat of optionsList) {
+        const isSel =
+          !suggestedStillMissing && selectedCatId === cat.id
+            ? 'selected'
+            : selectedCatId === cat.id
+              ? 'selected'
+              : '';
+        catOptionsHtml.push(
+          `<option value="${escapeHtmlAttr(cat.id)}" ${isSel}>${escapeHtmlAttr(cat.name)}</option>`
+        );
+      }
+
       return `
-        <tr data-scan-row-index="${idx}">
+        <tr data-scan-row-index="${idx}" data-movement-type="${tipo === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit'}">
           <td style="text-align: center;">
             <input
               type="checkbox"
@@ -636,8 +929,18 @@ export function renderStatementTransactionsRowsMarkup(rows = []) {
               data-scan-row-index="${idx}"
               aria-label="Tipo del movimiento ${idx + 1}"
             >
-              <option value="expense" ${tipo === 'expense' ? 'selected' : ''}>Gasto</option>
-              <option value="income" ${tipo === 'income' ? 'selected' : ''}>Ingreso</option>
+              <option value="expense" ${tipo === 'expense' ? 'selected' : ''}>Débito (Gasto)</option>
+              <option value="income" ${tipo === 'income' ? 'selected' : ''}>Crédito (Ingreso)</option>
+            </select>
+          </td>
+          <td>
+            <select
+              class="select-input ${suggestedStillMissing ? 'is-suggested-new-category' : ''}"
+              data-scan-row-field="categoryId"
+              data-scan-row-index="${idx}"
+              aria-label="Categoría del movimiento ${idx + 1}"
+            >
+              ${catOptionsHtml.join('')}
             </select>
           </td>
           <td style="text-align: center;">
@@ -698,7 +1001,7 @@ export function renderSmartScanModalMarkup() {
           <input
             type="file"
             id="${SMART_SCAN_MODAL_FILE_INPUT_ID}"
-            accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf"
+            accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
             class="sr-only"
           />
           <div id="${SMART_SCAN_THUMBNAIL_CONTAINER_ID}" class="smart-scan-thumbnail-container" data-preview-type="image">
@@ -733,6 +1036,12 @@ export function renderSmartScanModalMarkup() {
         </div>
 
         <div class="voucher-fields-pane">
+          <div
+            id="${ACCOUNT_NATURE_BADGE_ID}"
+            class="smart-scan-nature-badge is-hidden"
+            aria-live="polite"
+          ></div>
+
           <div id="smart-scan-tax-summary" class="voucher-tax-summary is-hidden"></div>
 
           <!-- Banner de creación dinámica cuando la cuenta identificada no existe en Firestore -->
@@ -767,6 +1076,36 @@ export function renderSmartScanModalMarkup() {
                 class="btn-secondary btn-sm"
                 data-action="cancel-create-account"
               >Cancelar</button>
+            </div>
+          </div>
+
+          <!-- Banner de sugerencia y creación dinámica de categorías faltantes -->
+          <div
+            id="${MISSING_CATEGORIES_BANNER_ID}"
+            class="smart-scan-missing-categories-banner is-hidden"
+            role="region"
+            aria-label="Categorías sugeridas por crear"
+          >
+            <strong id="smart-scan-missing-categories-title" style="display: block; font-size: 0.84rem; color: var(--color-brand, #10b981); margin-bottom: 0.25rem;">
+              ✨ Categorías sugeridas que aún no existen en tu espacio
+            </strong>
+            <p id="smart-scan-missing-categories-message" style="font-size: 0.77rem; color: var(--text-secondary); margin: 0 0 0.55rem 0;">
+              Puedes crearlas y asociarlas automáticamente a los movimientos detectados.
+            </p>
+            <div id="smart-scan-missing-categories-list" class="smart-scan-category-chips"></div>
+            <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.6rem;">
+              <button
+                type="button"
+                id="btn-accept-create-categories"
+                class="btn-primary btn-sm"
+                data-action="accept-create-categories"
+              >✨ Crear Categorías Sugeridas y Asociar</button>
+              <button
+                type="button"
+                id="btn-dismiss-create-categories"
+                class="btn-secondary btn-sm"
+                data-action="dismiss-create-categories"
+              >Omitir</button>
             </div>
           </div>
 
@@ -892,12 +1231,18 @@ export function renderSmartScanModalMarkup() {
                     <th>Concepto/Comercio</th>
                     <th>Monto</th>
                     <th>Tipo (Ingreso/Gasto)</th>
+                    <th>Categoría</th>
                     <th style="text-align: center;">Acción</th>
                   </tr>
                 </thead>
                 <tbody id="smart-scan-statement-tbody"></tbody>
               </table>
             </div>
+            <div
+              id="${DEBIT_CREDIT_BREAKDOWN_ID}"
+              class="smart-scan-debit-credit-breakdown is-hidden"
+              aria-live="polite"
+            ></div>
           </div>
         </div>
       </div>
@@ -1132,6 +1477,30 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
     throw new Error('Selecciona o acepta crear una Cuenta Asociada para guardar el Estado de Cuenta.');
   }
 
+  const resolvedWorkspaceId =
+    workspaceId || state?.activeWorkspaceId || state?.workspaceId || 'default_ws';
+
+  // Auto-crear y asociar categorías sugeridas faltantes que sigan seleccionadas en las filas
+  const pendingCategoriesToCreate = [];
+  for (const row of selectedRows) {
+    if (
+      row.needsCreation &&
+      row.suggestedNewCategory &&
+      (!row.categoryId || row.categoryId === row.suggestedNewCategory.id)
+    ) {
+      pendingCategoriesToCreate.push(row.suggestedNewCategory);
+    }
+  }
+  const { createdCategories, categoryIdMap } =
+    pendingCategoriesToCreate.length > 0
+      ? await createAndAssociateSuggestedCategories(pendingCategoriesToCreate, state, {
+          firestoreDb,
+          firestoreModule,
+          workspaceId: resolvedWorkspaceId,
+          storage,
+        })
+      : { createdCategories: [], categoryIdMap: new Map() };
+
   const savedTransactions = [];
   for (const row of selectedRows) {
     const rowFecha = String(
@@ -1145,8 +1514,12 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
       row.tipo === TRANSACTION_TYPES.INCOME || row.type === TRANSACTION_TYPES.INCOME
         ? TRANSACTION_TYPES.INCOME
         : TRANSACTION_TYPES.EXPENSE;
+    const mappedCatId =
+      (row.categoryId && categoryIdMap.get(row.categoryId)) ||
+      (row.suggestedNewCategory?.id && categoryIdMap.get(row.suggestedNewCategory.id)) ||
+      row.categoryId;
     const rowCategoryId =
-      row.categoryId || (rowTipo === TRANSACTION_TYPES.INCOME ? 'salary' : 'groceries');
+      mappedCatId || (rowTipo === TRANSACTION_TYPES.INCOME ? 'salary' : 'groceries');
 
     const baseTx =
       typeof recordTransactionFn === 'function'
@@ -1187,9 +1560,6 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
     targetAccount.currentBalance = newAccountBalance;
     targetAccount.balance = newAccountBalance;
   }
-
-  const resolvedWorkspaceId =
-    workspaceId || state?.activeWorkspaceId || state?.workspaceId || 'default_ws';
 
   // Persistencia atómica en Firestore mediante writeBatch
   if (firestoreDb && firestoreModule) {
@@ -1329,6 +1699,7 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
     saved: true,
     action: 'statement_batch',
     createdAccount,
+    createdCategories,
     accountId: targetAccountId,
     savedCount: savedTransactions.length,
     savedTransactions,
@@ -1411,7 +1782,7 @@ export async function confirmAndPersistSmartScanTransaction(
     state?.categories || [],
     extractedData.categoriaSugerida || ''
   );
-  const categoryId = String(
+  let categoryId = String(
     extractedData.categoryId ||
       inferredCat.categoryId ||
       (tipoTransaccion === TRANSACTION_TYPES.INCOME ? 'salary' : 'groceries')
@@ -1419,6 +1790,38 @@ export async function confirmAndPersistSmartScanTransaction(
   const categoriaSugerida = String(
     extractedData.categoriaSugerida || inferredCat.categoriaSugerida || 'Supermercado'
   ).trim();
+
+  let createdCategories = [];
+  const pendingSuggestedSingle =
+    extractedData.suggestedNewCategory ||
+    (inferredCat.needsCreation ? inferredCat.suggestedNewCategory : null);
+  if (
+    pendingSuggestedSingle &&
+    (!categoryId || categoryId === pendingSuggestedSingle.id) &&
+    !findExistingWorkspaceCategory(
+      state?.categories || [],
+      categoryId,
+      pendingSuggestedSingle.name,
+      tipoTransaccion
+    )
+  ) {
+    const catCreation = await createAndAssociateSuggestedCategories(
+      [pendingSuggestedSingle],
+      state,
+      {
+        firestoreDb,
+        firestoreModule,
+        workspaceId:
+          workspaceId || state?.activeWorkspaceId || state?.workspaceId || '',
+        storage,
+      }
+    );
+    createdCategories = catCreation.createdCategories;
+    categoryId =
+      catCreation.categoryIdMap.get(pendingSuggestedSingle.id) ||
+      createdCategories[0]?.id ||
+      categoryId;
+  }
 
   let accountId = String(extractedData.accountId || '').trim();
   let updatedAccount = state.accounts.find((acc) => acc.id === accountId) || null;
@@ -1662,6 +2065,7 @@ export async function confirmAndPersistSmartScanTransaction(
     action: effectiveAction,
     saved: true,
     createdAccount,
+    createdCategories,
     accountId,
     transaction: savedTx,
     updatedAccount,
@@ -1693,6 +2097,8 @@ export class SmartScanModal {
     this.firestoreModule = options.firestoreModule || null;
     this.recordTransactionFn = options.recordTransactionFn || null;
     this.onSaved = typeof options.onSaved === 'function' ? options.onSaved : null;
+    this.onCategoriesCreated =
+      typeof options.onCategoriesCreated === 'function' ? options.onCategoriesCreated : null;
     this._externalShowToast =
       typeof options.showToast === 'function' ? options.showToast : null;
     this.showToast = (message) => this.displayForegroundToast(message);
@@ -1709,6 +2115,7 @@ export class SmartScanModal {
     this.statementRows = [];
     this.createMissingAccountAccepted = false;
     this.createMissingAccountConfirmed = false;
+    this.dismissedMissingCategories = false;
     this.modalEl = options.modalEl || null;
     this._toastTimer = null;
     this._bound = false;
@@ -1920,6 +2327,9 @@ export class SmartScanModal {
     const addRowBtn = modal.querySelector('#btn-smart-scan-add-row');
     const acceptCreateAccBtn = modal.querySelector('#btn-accept-create-account');
     const cancelCreateAccBtn = modal.querySelector('#btn-cancel-create-account');
+    const acceptCreateCatsBtn = modal.querySelector('#btn-accept-create-categories');
+    const dismissCreateCatsBtn = modal.querySelector('#btn-dismiss-create-categories');
+    const missingCatsListEl = modal.querySelector('#smart-scan-missing-categories-list');
     const modalFileInput = modal.querySelector(`#${SMART_SCAN_MODAL_FILE_INPUT_ID}`);
     const pickFileBtn = modal.querySelector('#btn-smart-scan-pick-file');
     const processFileBtn = modal.querySelector(`#${SMART_SCAN_PROCESS_BUTTON_ID}`);
@@ -1993,12 +2403,24 @@ export class SmartScanModal {
       if (selectedType === SMART_SCAN_DOCUMENT_TYPES.BANK_STATEMENT) {
         const currentCurrency =
           modal.querySelector('#smart-scan-currency-select')?.value || 'HNL';
+        const stateCats = this.getState()?.categories || [];
         const parsedFromRawText = this.currentExtracted?.rawText
           ? parseStatementTransactions(this.currentExtracted.rawText, currentCurrency)
           : [];
         if (parsedFromRawText.length > 0) {
-          this.statementRows = parsedFromRawText;
+          this.statementRows = abstractDocumentBodyTransactions(
+            { ...this.currentExtracted, statementItems: parsedFromRawText },
+            { currency: currentCurrency },
+            stateCats
+          );
         } else if (this.statementRows.length === 0) {
+          const fallbackConcept = merchantInput?.value || this.currentExtracted?.comercio || '';
+          const fallbackCat = inferSmartScanCategory(
+            fallbackConcept,
+            fallbackConcept,
+            TRANSACTION_TYPES.EXPENSE,
+            stateCats
+          );
           this.statementRows = [
             {
               id: 'stmt_tx_1',
@@ -2007,24 +2429,39 @@ export class SmartScanModal {
                 dateInput?.value ||
                 this.currentExtracted?.fecha ||
                 new Date().toISOString().slice(0, 10),
-              comercio: merchantInput?.value || this.currentExtracted?.comercio || '',
+              comercio: fallbackConcept,
               monto: sanitizeSmartScanAmount(
                 amountInput?.value || this.currentExtracted?.monto || 0
               ),
               moneda: currentCurrency,
+              movementType: 'debit',
               tipo: TRANSACTION_TYPES.EXPENSE,
+              type: TRANSACTION_TYPES.EXPENSE,
+              categoryId: fallbackCat.categoryId,
+              categoriaSugerida: fallbackCat.categoriaSugerida,
+              categoryExists: fallbackCat.categoryExists,
+              needsCreation: fallbackCat.needsCreation,
+              suggestedNewCategory: fallbackCat.suggestedNewCategory,
             },
           ];
         }
       } else {
         const txType = getTransactionTypeForDocument(selectedType);
+        if (this.currentExtracted) {
+          this.currentExtracted.tipoTransaccion = txType;
+          this.currentExtracted.movementType =
+            txType === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit';
+        }
         this.populateCategoryOptions(
           txType,
           modal.querySelector('#smart-scan-category-select')?.value,
-          this.currentExtracted?.categoriaSugerida || ''
+          this.currentExtracted?.categoriaSugerida || '',
+          this.currentExtracted?.suggestedNewCategory || null
         );
       }
       this.syncAdaptiveViewMode();
+      this.updateAccountNatureBadge();
+      this.updateMissingCategoriesBanner();
     });
 
     // Al cambiar moneda, actualiza el resumen dinámico del pie del modal si está en Estado de Cuenta
@@ -2065,6 +2502,28 @@ export class SmartScanModal {
       this.createMissingAccountAccepted = false;
       const bannerEl = this.doc?.getElementById('smart-scan-missing-account-banner');
       bannerEl?.classList.add('is-hidden');
+    });
+
+    // Botón [✨ Crear Categorías Sugeridas y Asociar] en el banner de categorías sugeridas
+    acceptCreateCatsBtn?.addEventListener('click', async () => {
+      await this.handleCreateSuggestedCategories();
+    });
+
+    // Botón [Omitir] en el banner de categorías sugeridas
+    dismissCreateCatsBtn?.addEventListener('click', () => {
+      this.dismissedMissingCategories = true;
+      const catBannerEl = this.findElement(MISSING_CATEGORIES_BANNER_ID);
+      catBannerEl?.classList?.add?.('is-hidden');
+    });
+
+    // Clic individual en chips de categorías sugeridas ("+ Crear")
+    missingCatsListEl?.addEventListener('click', async (event) => {
+      const chipBtn = event.target?.closest?.('[data-action="create-single-suggested-category"]');
+      if (!chipBtn) return;
+      const targetId = chipBtn.getAttribute('data-suggested-cat-id') || '';
+      if (targetId) {
+        await this.handleCreateSuggestedCategories(targetId);
+      }
     });
 
     // Eventos delegados de la tabla interactiva de Estado de Cuenta (edición de celdas, checkboxes y eliminar)
@@ -2175,30 +2634,50 @@ export class SmartScanModal {
    */
   renderStatementTable() {
     const tbody = this.findElement('smart-scan-statement-tbody');
+    const state = this.getState();
     if (tbody) {
-      tbody.innerHTML = renderStatementTransactionsRowsMarkup(this.statementRows);
+      tbody.innerHTML = renderStatementTransactionsRowsMarkup(
+        this.statementRows,
+        state?.categories || []
+      );
     }
     this.updateSubmitButtonLabel();
+    this.updateMissingCategoriesBanner();
   }
 
   /**
    * Actualiza una celda de la fila `index` en `this.statementRows`.
    * @param {number} index
-   * @param {'fecha'|'comercio'|'monto'|'tipo'|'selected'} field
+   * @param {'fecha'|'comercio'|'monto'|'tipo'|'categoryId'|'selected'} field
    * @param {any} value
    */
   updateStatementRowCell(index, field, value) {
     const row = this.statementRows[index];
     if (!row) return;
+    const state = this.getState();
+    const stateCategories = state?.categories || [];
 
     if (field === 'selected') {
       row.selected = Boolean(value);
+      this.updateMissingCategoriesBanner();
     } else if (field === 'fecha') {
       row.fecha = String(value || '').slice(0, 10);
       row.date = row.fecha;
     } else if (field === 'comercio') {
       row.comercio = String(value || '');
       row.concept = row.comercio;
+      const inferred = inferSmartScanCategory(
+        row.comercio,
+        row.comercio,
+        row.tipo || TRANSACTION_TYPES.EXPENSE,
+        stateCategories
+      );
+      row.categoryId = inferred.categoryId;
+      row.categoriaSugerida = inferred.categoriaSugerida;
+      row.categoryExists = inferred.categoryExists;
+      row.needsCreation = inferred.needsCreation;
+      row.suggestedNewCategory = inferred.suggestedNewCategory;
+      this.updateMissingCategoriesBanner();
     } else if (field === 'monto') {
       row.monto = sanitizeSmartScanAmount(value);
       row.amount = row.monto;
@@ -2208,6 +2687,36 @@ export class SmartScanModal {
           ? TRANSACTION_TYPES.INCOME
           : TRANSACTION_TYPES.EXPENSE;
       row.type = row.tipo;
+      row.movementType = row.tipo === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit';
+      const inferred = inferSmartScanCategory(
+        row.comercio || '',
+        row.comercio || '',
+        row.tipo,
+        stateCategories
+      );
+      row.categoryId = inferred.categoryId;
+      row.categoriaSugerida = inferred.categoriaSugerida;
+      row.categoryExists = inferred.categoryExists;
+      row.needsCreation = inferred.needsCreation;
+      row.suggestedNewCategory = inferred.suggestedNewCategory;
+      this.renderStatementTable();
+      return;
+    } else if (field === 'categoryId') {
+      const selectedId = String(value || '').trim();
+      row.categoryId = selectedId;
+      const existing = findExistingWorkspaceCategory(
+        stateCategories,
+        selectedId,
+        '',
+        row.tipo || TRANSACTION_TYPES.EXPENSE
+      );
+      if (existing) {
+        row.categoriaSugerida = existing.name;
+        row.categoryExists = true;
+        row.needsCreation = false;
+        row.suggestedNewCategory = null;
+      }
+      this.updateMissingCategoriesBanner();
     }
 
     this.updateSubmitButtonLabel();
@@ -2286,7 +2795,244 @@ export class SmartScanModal {
       } else {
         footerSummaryEl.classList?.add?.('is-hidden');
       }
+
+      const breakdownEl = this.findElement(DEBIT_CREDIT_BREAKDOWN_ID);
+      if (breakdownEl) {
+        if (isStmt && selectedRows.length > 0) {
+          const dcSummary = formatDebitCreditStatementSummary(this.statementRows, currency);
+          breakdownEl.textContent = dcSummary.label;
+          breakdownEl.classList?.remove?.('is-hidden');
+        } else {
+          breakdownEl.classList?.add?.('is-hidden');
+        }
+      }
     }
+  }
+
+  /**
+   * Actualiza el distintivo visual de naturaleza Débito vs. Crédito del documento escaneado.
+   */
+  updateAccountNatureBadge() {
+    const badgeEl = this.findElement(ACCOUNT_NATURE_BADGE_ID);
+    if (!badgeEl) return;
+
+    const isStmt = this.isStatementMode();
+    const accountNature =
+      this.currentExtracted?.accountNature ||
+      this.currentExtracted?.headerAbstraction?.accountNature ||
+      (this.currentExtracted?.detectedAccountType === 'card' ? 'credit' : 'debit');
+    const accountTypeLabel =
+      this.currentExtracted?.detectedAccountTypeLabel ||
+      this.currentExtracted?.headerAbstraction?.accountTypeLabel ||
+      '';
+    const movementType =
+      this.currentExtracted?.movementType ||
+      (this.currentExtracted?.tipoTransaccion === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit');
+
+    const text = formatAccountNatureBadgeText(
+      accountNature,
+      accountTypeLabel,
+      movementType,
+      isStmt
+    );
+    badgeEl.textContent = text;
+    if (badgeEl.dataset) {
+      badgeEl.dataset.accountNature = accountNature;
+      badgeEl.dataset.movementType = movementType;
+    }
+    badgeEl.classList?.remove?.('is-hidden', 'is-debit', 'is-credit');
+    badgeEl.classList?.add?.(
+      (isStmt ? accountNature : movementType) === 'credit' ? 'is-credit' : 'is-debit'
+    );
+  }
+
+  /**
+   * Obtiene la lista deduplicada de categorías sugeridas que aún no existen en el workspace.
+   * @returns {Array<object>}
+   */
+  getMissingSuggestedCategories() {
+    const state = this.getState();
+    const categoriesCatalog = state?.categories || [];
+    if (this.isStatementMode()) {
+      return findMissingSuggestedCategories(this.statementRows, categoriesCatalog);
+    }
+    if (!this.currentExtracted) return [];
+    return findMissingSuggestedCategories(this.currentExtracted, categoriesCatalog);
+  }
+
+  /**
+   * Muestra u oculta el banner `#smart-scan-missing-categories-banner` con chips interactivos
+   * para crear y asociar categorías sugeridas que aún no existen en el espacio del usuario.
+   */
+  updateMissingCategoriesBanner() {
+    const bannerEl = this.findElement(MISSING_CATEGORIES_BANNER_ID);
+    if (!bannerEl) return;
+
+    const missingList = this.getMissingSuggestedCategories();
+    if (missingList.length === 0 || this.dismissedMissingCategories) {
+      bannerEl.classList?.add?.('is-hidden');
+      return;
+    }
+
+    const titleEl = this.findElement('smart-scan-missing-categories-title');
+    const listEl = this.findElement('smart-scan-missing-categories-list');
+    const acceptBtnEl = this.findElement('btn-accept-create-categories');
+
+    if (titleEl) {
+      titleEl.textContent =
+        missingList.length === 1
+          ? `✨ Categoría sugerida no existente: "${missingList[0].name}"`
+          : `✨ ${missingList.length} categorías sugeridas aún no existen en tu espacio`;
+    }
+
+    if (listEl) {
+      listEl.innerHTML = missingList
+        .map((cat) => {
+          const typeBadge =
+            cat.type === TRANSACTION_TYPES.INCOME ? 'Crédito / Ingreso' : 'Débito / Gasto';
+          const safeName = String(cat.name || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+          const safeId = String(cat.id || '').replace(/"/g, '&quot;');
+          const countBadge =
+            cat.matchingRowCount > 1 ? ` · ${cat.matchingRowCount} movs` : '';
+          return `
+            <span class="smart-scan-category-chip" data-suggested-cat-chip="${safeId}">
+              <span class="smart-scan-category-dot" style="background: ${cat.color || '#10b981'};"></span>
+              <span>${safeName} <small>(${typeBadge}${countBadge})</small></span>
+              <button
+                type="button"
+                class="smart-scan-chip-create-btn"
+                data-action="create-single-suggested-category"
+                data-suggested-cat-id="${safeId}"
+                aria-label="Crear y asociar categoría ${safeName}"
+              >+ Crear</button>
+            </span>
+          `.trim();
+        })
+        .join('');
+    }
+
+    if (acceptBtnEl) {
+      acceptBtnEl.textContent =
+        missingList.length === 1
+          ? `✨ Crear Categoría "${missingList[0].name}" y Asociar`
+          : `✨ Crear ${missingList.length} Categorías Sugeridas y Asociar`;
+    }
+
+    bannerEl.classList?.remove?.('is-hidden');
+  }
+
+  /**
+   * Crea una o todas las categorías sugeridas faltantes en `state.categories` (y Firestore/storage)
+   * y las asocia automáticamente a los movimientos correspondientes del modal.
+   *
+   * @param {string} [specificCategoryId='']
+   * @returns {Promise<Array<object>>}
+   */
+  async handleCreateSuggestedCategories(specificCategoryId = '') {
+    const missingList = this.getMissingSuggestedCategories();
+    const toCreate = specificCategoryId
+      ? missingList.filter((c) => c.id === specificCategoryId)
+      : missingList;
+    if (toCreate.length === 0) return [];
+
+    const state = this.getState();
+    const { createdCategories, categoryIdMap } = await createAndAssociateSuggestedCategories(
+      toCreate,
+      state,
+      {
+        firestoreDb: this.firestoreDb,
+        firestoreModule: this.firestoreModule,
+        workspaceId: this.getActiveWorkspaceId(),
+        storage: this.storage,
+      }
+    );
+
+    const createdIds = new Set(toCreate.map((c) => c.id));
+    const resolveAssociatedId = (oldId, name, txType) => {
+      if (oldId && categoryIdMap.has(oldId)) return categoryIdMap.get(oldId);
+      if (name && categoryIdMap.has(String(name).toLowerCase())) {
+        return categoryIdMap.get(String(name).toLowerCase());
+      }
+      const existing = findExistingWorkspaceCategory(state.categories || [], oldId, name, txType);
+      return existing ? existing.id : oldId;
+    };
+
+    // Re-asociar filas de Estado de Cuenta
+    for (const row of this.statementRows) {
+      const targetId = row.suggestedNewCategory?.id || row.categoryId;
+      if (row.needsCreation && (createdIds.has(targetId) || !specificCategoryId)) {
+        const mappedId = resolveAssociatedId(
+          targetId,
+          row.suggestedNewCategory?.name || row.categoriaSugerida,
+          row.tipo || TRANSACTION_TYPES.EXPENSE
+        );
+        const existing = findExistingWorkspaceCategory(
+          state.categories || [],
+          mappedId,
+          row.suggestedNewCategory?.name || row.categoriaSugerida,
+          row.tipo || TRANSACTION_TYPES.EXPENSE
+        );
+        if (existing) {
+          row.categoryId = existing.id;
+          row.categoriaSugerida = existing.name;
+          row.categoryExists = true;
+          row.needsCreation = false;
+          row.suggestedNewCategory = null;
+        }
+      }
+    }
+
+    // Re-asociar comprobante individual si aplica
+    if (this.currentExtracted) {
+      const singleTargetId =
+        this.currentExtracted.suggestedNewCategory?.id || this.currentExtracted.categoryId;
+      if (
+        this.currentExtracted.needsCreation &&
+        (createdIds.has(singleTargetId) || !specificCategoryId)
+      ) {
+        const existingSingle = findExistingWorkspaceCategory(
+          state.categories || [],
+          resolveAssociatedId(
+            singleTargetId,
+            this.currentExtracted.suggestedNewCategory?.name ||
+              this.currentExtracted.categoriaSugerida,
+            this.currentExtracted.tipoTransaccion || TRANSACTION_TYPES.EXPENSE
+          ),
+          this.currentExtracted.suggestedNewCategory?.name ||
+            this.currentExtracted.categoriaSugerida,
+          this.currentExtracted.tipoTransaccion || TRANSACTION_TYPES.EXPENSE
+        );
+        if (existingSingle) {
+          this.currentExtracted.categoryId = existingSingle.id;
+          this.currentExtracted.categoriaSugerida = existingSingle.name;
+          this.currentExtracted.categoryExists = true;
+          this.currentExtracted.needsCreation = false;
+          this.currentExtracted.suggestedNewCategory = null;
+        }
+      }
+      this.populateCategoryOptions(
+        this.currentExtracted.tipoTransaccion || TRANSACTION_TYPES.EXPENSE,
+        this.currentExtracted.categoryId,
+        this.currentExtracted.categoriaSugerida,
+        this.currentExtracted.suggestedNewCategory || null
+      );
+    }
+
+    this.renderStatementTable();
+    this.updateMissingCategoriesBanner();
+
+    if (createdCategories.length > 0) {
+      const namesStr = createdCategories.map((c) => `"${c.name}"`).join(', ');
+      this.showToast(`✅ Categoría(s) creada(s) y asociada(s): ${namesStr}`);
+      if (typeof this.onCategoriesCreated === 'function') {
+        this.onCategoriesCreated(createdCategories);
+      }
+    }
+
+    return createdCategories;
   }
 
   /**
@@ -2522,7 +3268,8 @@ export class SmartScanModal {
   populateCategoryOptions(
     txType = TRANSACTION_TYPES.EXPENSE,
     selectedCategoryId = '',
-    categoriaSugerida = ''
+    categoriaSugerida = '',
+    suggestedNewCategory = null
   ) {
     const catSelect = this.doc?.getElementById('smart-scan-category-select');
     if (!catSelect) return;
@@ -2542,9 +3289,19 @@ export class SmartScanModal {
         .toLowerCase()
         .trim();
 
+    const suggestedStillMissing =
+      suggestedNewCategory &&
+      suggestedNewCategory.name &&
+      !findExistingWorkspaceCategory(
+        stateCategories,
+        suggestedNewCategory.id,
+        suggestedNewCategory.name,
+        txType
+      );
+
     // Si categoriaSugerida viene con una etiqueta específica (ej. "Servicios Públicos" o "Combustible"),
     // asegurar que la opción seleccionada refleje tanto el categoryId como la etiqueta sugerida
-    if (categoriaSugerida) {
+    if (categoriaSugerida && !suggestedStillMissing) {
       const targetNorm = normalizeLabel(categoriaSugerida);
       const matchingExisting = baseList.find(
         (c) =>
@@ -2559,11 +3316,20 @@ export class SmartScanModal {
       }
     }
 
-    catSelect.innerHTML = baseList
-      .map((c) => `<option value="${c.id}">${c.name}</option>`)
-      .join('');
+    const optionsMarkup = [];
+    if (suggestedStillMissing) {
+      optionsMarkup.push(
+        `<option value="${suggestedNewCategory.id}" data-suggested-new="true">✨ Crear: ${suggestedNewCategory.name}</option>`
+      );
+    }
+    for (const c of baseList) {
+      optionsMarkup.push(`<option value="${c.id}">${c.name}</option>`);
+    }
+    catSelect.innerHTML = optionsMarkup.join('');
 
-    if (selectedCategoryId && baseList.some((c) => c.id === selectedCategoryId)) {
+    if (suggestedStillMissing && (!selectedCategoryId || selectedCategoryId === suggestedNewCategory.id)) {
+      catSelect.value = suggestedNewCategory.id;
+    } else if (selectedCategoryId && baseList.some((c) => c.id === selectedCategoryId)) {
       catSelect.value = selectedCategoryId;
     } else if (categoriaSugerida) {
       const targetNorm = normalizeLabel(categoriaSugerida);
@@ -2688,7 +3454,11 @@ export class SmartScanModal {
     // 3a) Abstracción del Encabezado (Datos de Cuenta)
     const headerData = abstractDocumentHeaderAccountData(extracted, state);
     // 3b) Abstracción del Detalle del Contenido (Lista de Transacciones)
-    const bodyTransactions = abstractDocumentBodyTransactions(extracted, headerData);
+    const bodyTransactions = abstractDocumentBodyTransactions(
+      extracted,
+      headerData,
+      state?.categories || []
+    );
 
     const accountInfo = extracted.accountInfo || {};
     const normalizedDate = normalizeSmartScanDate(
@@ -2739,11 +3509,13 @@ export class SmartScanModal {
       inferredCat.categoriaSugerida;
 
     const accountExistsInFirestore = Boolean(headerData.accountMatch?.matched);
+    this.dismissedMissingCategories = false;
     this.currentExtracted = {
       ...extracted,
       bankName: headerData.bankName,
       detectedBank: headerData.bankName,
       detectedAccountType: headerData.accountType,
+      accountNature: headerData.accountNature,
       detectedAccountTypeLabel: headerData.accountTypeLabel,
       fecha: normalizedDate,
       date: normalizedDate,
@@ -2758,8 +3530,13 @@ export class SmartScanModal {
       tipoDocumento,
       documentType: tipoDocumento,
       tipoTransaccion,
+      movementType:
+        tipoTransaccion === TRANSACTION_TYPES.INCOME ? 'credit' : 'debit',
       categoryId: resolvedCategoryId,
       categoriaSugerida: resolvedCategoriaSugerida,
+      categoryExists: inferredCat.categoryExists,
+      needsCreation: inferredCat.needsCreation,
+      suggestedNewCategory: inferredCat.suggestedNewCategory,
       headerAbstraction: {
         ...headerData,
         accountExistsInFirestore,
@@ -2801,7 +3578,8 @@ export class SmartScanModal {
     this.populateCategoryOptions(
       tipoTransaccion,
       resolvedCategoryId,
-      resolvedCategoriaSugerida
+      resolvedCategoriaSugerida,
+      inferredCat.suggestedNewCategory || null
     );
 
     this.renderAccountSelector(
@@ -2815,6 +3593,8 @@ export class SmartScanModal {
       headerData.bankName
     );
     this.renderStatementTable();
+    this.updateAccountNatureBadge();
+    this.updateMissingCategoriesBanner();
 
     if (taxSummaryEl) {
       const { subtotal = 0, isv = 0, devolIsv = 0 } = extracted.breakdown || {};
@@ -3023,6 +3803,12 @@ export class SmartScanModal {
       mimeType === 'application/pdf' ||
       fileName.endsWith('.pdf') ||
       (typeof file === 'string' && file.trim().startsWith('data:application/pdf'));
+    const isTextOrCsv =
+      mimeType === 'text/csv' ||
+      mimeType === 'text/plain' ||
+      mimeType === 'application/vnd.ms-excel' ||
+      fileName.endsWith('.csv') ||
+      fileName.endsWith('.txt');
 
     const state = this.getState();
     // Pre-poblar selectores de categoría y cuentas para que el modal jamás luzca vacío durante la carga
@@ -3051,6 +3837,43 @@ export class SmartScanModal {
     if (saveBtn) saveBtn.disabled = true;
 
     try {
+      // Si es un archivo de texto plano / CSV (ej. BAC Credomatic CSV o TXT con pipes), parsear directamente a costo 0
+      if (isTextOrCsv) {
+        const rawFileText =
+          typeof file?.text === 'function'
+            ? await file.text()
+            : typeof file?.rawText === 'string'
+              ? file.rawText
+              : typeof file === 'string'
+                ? file
+                : '';
+        const parsedTextDoc = parseSmartScanText(rawFileText, state, {
+          storage: this.storage,
+          ...extraOptions,
+        });
+        const accNum = String(
+          parsedTextDoc.accountNumber || parsedTextDoc.cuentaIdentificada || ''
+        ).trim();
+        const accountMatch = await matchAccountFromWorkspace(
+          accNum,
+          state?.accounts || [],
+          {
+            firestoreDb: extraOptions.firestoreDb || this.firestoreDb,
+            firestoreModule: extraOptions.firestoreModule || this.firestoreModule,
+            workspaceId: extraOptions.workspaceId || this.getActiveWorkspaceId(),
+          }
+        );
+        const textResult = {
+          ...parsedTextDoc,
+          accountMatch,
+          accountExists: Boolean(accountMatch.matched),
+          accountId: accountMatch.matched ? accountMatch.accountId : '',
+          extractionSource: fileName.endsWith('.csv') ? 'csv-native' : 'txt-native',
+        };
+        this.openWithExtractedData(textResult);
+        return textResult;
+      }
+
       // Renderizar vista previa inmediata (tanto para imágenes PNG/JPG/WEBP como primera página de PDF en Canvas)
       const thumbPreview = await renderDocumentPreviewThumbnail(file, this.doc, {
         ...extraOptions,

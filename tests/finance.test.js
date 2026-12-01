@@ -7239,3 +7239,790 @@ describe('39. Refactor UI/UX de "Presupuestos y Genkit IA" (BudgetsView.js + sty
   });
 });
 
+// ============================================================================
+// 40. Estado de Cuenta de Débito (Ficohsa), Detección Débito vs. Crédito y
+//     Sugerencia / Creación Dinámica de Categorías Faltantes en SmartScanModal
+// ============================================================================
+describe('40. Estado de Cuenta de Débito (Ficohsa), Detección Débito vs. Crédito y Creación Dinámica de Categorías Sugeridas', () => {
+  it('1. parsea el Estado de Cuenta de Débito Ficohsa (tanto en formato OCR agrupado por columnas como PDF vectorial espacial) e identifica Débito vs. Crédito a nivel de cuenta y de movimiento', async () => {
+    const {
+      detectStatementAccountNature,
+      parseStatementHeaderAccountData,
+      parseStatementTransactions,
+      parseBankStatementTextData,
+    } = await import('../src/js/services/bankParsers.js');
+    const {
+      extractPdfData,
+      extractSpatialDebitCreditColumnHints,
+    } = await import('../src/js/services/pdfExtractor.js');
+
+    // A) Texto OCR real agrupado por columnas del Estado de Cuenta de Débito Ficohsa compartido
+    const ficohsaOcrGroupedText = `
+Este documento constituye un resumen de los movimientos y saldos registrados en su cuenta a la fecha de corte indicada.
+001- 235 - 000000010733
+BL G BLD FFAA N4609 COL GUAYMURAS TEGUCI
+ $3,067.33
+Fecha No. Documento Descripción Débitos Créditos Saldos
+13-11-2026
+24-11-2026
+24-11-2026
+24-11-2026
+27-11-2026
+14080099
+464873
+464873
+37302238
+14250212
+CREDITO PAGO PROVEEDORES/BNKEL
+DEBITO TRANF GFF
+COMISION TRNSF GFF + 7%
+COBRO ITBMS 7%
+CREDITO PAGO PROVEEDORES/BNKEL
+4,500.00
+5.00
+0.35
+1,500.00
+1,500.00
+4,567.33
+67.33
+62.33
+61.98
+1,561.98
+ Saldo Inicial 
+BARAHONA ALVARADO ,MAUREEN FLOR
+ $3,000.00 $4,505.35
+ Créditos Débitos 
+Cliente:
+Dirección:
+Moneda: USD
+Cuenta:
+Fecha de Emisión:
+Período: Del 01-11-2026 al 30-11-2026
+01-12-2026
+ $1,561.98
+ Saldo Actual 
+    `;
+
+    const header = parseStatementHeaderAccountData(ficohsaOcrGroupedText);
+    assert.equal(header.bankName, 'Banco Ficohsa');
+    assert.equal(header.accountNumber, '001235000000010733');
+    assert.equal(header.currency, 'USD');
+    assert.equal(header.accountNature, 'debit');
+    assert.equal(header.accountType, 'bank');
+    assert.equal(header.statementDocumentType, 'Estado de Cuenta (Débito)');
+    assert.equal(header.owner, 'BARAHONA ALVARADO, MAUREEN FLOR');
+    assert.equal(header.initialBalance, 3067.33);
+    assert.equal(header.totalCredits, 3000);
+    assert.equal(header.totalDebits, 4505.35);
+    assert.equal(header.currentBalance, 1561.98);
+    assert.equal(header.periodStart, '2026-11-01');
+    assert.equal(header.periodEnd, '2026-11-30');
+
+    const txs = parseStatementTransactions(ficohsaOcrGroupedText, header.currency);
+    assert.equal(txs.length, 5);
+
+    // 13-11-2026 | 14080099 | CREDITO PAGO PROVEEDORES/BNKEL | Crédito 1,500.00 | Saldo 4,567.33
+    assert.equal(txs[0].date, '2026-11-13');
+    assert.equal(txs[0].documentNumber, '14080099');
+    assert.equal(txs[0].concept, 'CREDITO PAGO PROVEEDORES/BNKEL');
+    assert.equal(txs[0].amount, 1500);
+    assert.equal(txs[0].movementType, 'credit');
+    assert.equal(txs[0].type, 'income');
+
+    // 24-11-2026 | 464873 | DEBITO TRANF GFF | Débito 4,500.00 | Saldo 67.33
+    assert.equal(txs[1].date, '2026-11-24');
+    assert.equal(txs[1].documentNumber, '464873');
+    assert.equal(txs[1].concept, 'DEBITO TRANF GFF');
+    assert.equal(txs[1].amount, 4500);
+    assert.equal(txs[1].movementType, 'debit');
+    assert.equal(txs[1].type, 'expense');
+
+    // 24-11-2026 | 464873 | COMISION TRNSF GFF + 7% | Débito 5.00 | Saldo 62.33
+    assert.equal(txs[2].date, '2026-11-24');
+    assert.equal(txs[2].concept, 'COMISION TRNSF GFF + 7%');
+    assert.equal(txs[2].amount, 5);
+    assert.equal(txs[2].movementType, 'debit');
+    assert.equal(txs[2].type, 'expense');
+
+    // 24-11-2026 | 37302238 | COBRO ITBMS 7% | Débito 0.35 | Saldo 61.98
+    assert.equal(txs[3].date, '2026-11-24');
+    assert.equal(txs[3].concept, 'COBRO ITBMS 7%');
+    assert.equal(txs[3].amount, 0.35);
+    assert.equal(txs[3].movementType, 'debit');
+    assert.equal(txs[3].type, 'expense');
+
+    // 27-11-2026 | 14250212 | CREDITO PAGO PROVEEDORES/BNKEL | Crédito 1,500.00 | Saldo 1,561.98
+    assert.equal(txs[4].date, '2026-11-27');
+    assert.equal(txs[4].documentNumber, '14250212');
+    assert.equal(txs[4].concept, 'CREDITO PAGO PROVEEDORES/BNKEL');
+    assert.equal(txs[4].amount, 1500);
+    assert.equal(txs[4].movementType, 'credit');
+    assert.equal(txs[4].type, 'income');
+
+    // B) PDF Vectorial espacial (pdfjs-dist) con coordenadas X de columnas Débitos / Créditos / Saldos
+    const spatialItems = [
+      { str: 'Ficohsa', transform: [1, 0, 0, 1, 30, 780] },
+      { str: 'Estado de Cuenta', transform: [1, 0, 0, 1, 420, 780] },
+      { str: 'Cliente: BARAHONA ALVARADO ,MAUREEN FLOR', transform: [1, 0, 0, 1, 30, 740] },
+      { str: 'Cuenta: 001- 235 - 000000010733', transform: [1, 0, 0, 1, 350, 740] },
+      { str: 'Moneda: USD', transform: [1, 0, 0, 1, 30, 710] },
+      { str: 'Saldo Inicial', transform: [1, 0, 0, 1, 40, 670] },
+      { str: 'Créditos', transform: [1, 0, 0, 1, 180, 670] },
+      { str: 'Débitos', transform: [1, 0, 0, 1, 320, 670] },
+      { str: 'Saldo Actual', transform: [1, 0, 0, 1, 460, 670] },
+      { str: '$3,067.33', transform: [1, 0, 0, 1, 40, 650] },
+      { str: '$3,000.00', transform: [1, 0, 0, 1, 180, 650] },
+      { str: '$4,505.35', transform: [1, 0, 0, 1, 320, 650] },
+      { str: '$1,561.98', transform: [1, 0, 0, 1, 460, 650] },
+      { str: 'Fecha', transform: [1, 0, 0, 1, 30, 600] },
+      { str: 'No. Documento', transform: [1, 0, 0, 1, 95, 600] },
+      { str: 'Descripción', transform: [1, 0, 0, 1, 175, 600] },
+      { str: 'Débitos', transform: [1, 0, 0, 1, 330, 600] },
+      { str: 'Créditos', transform: [1, 0, 0, 1, 430, 600] },
+      { str: 'Saldos', transform: [1, 0, 0, 1, 520, 600] },
+      // Fila 1: movimiento sin palabra "CREDITO" explícita, determinado por X=430 (Créditos) y saldo corrido
+      { str: '13-11-2026', transform: [1, 0, 0, 1, 30, 580] },
+      { str: '14080099', transform: [1, 0, 0, 1, 95, 580] },
+      { str: 'LIQUIDACION BNKEL', transform: [1, 0, 0, 1, 175, 580] },
+      { str: '1,500.00', transform: [1, 0, 0, 1, 430, 580] },
+      { str: '4,567.33', transform: [1, 0, 0, 1, 520, 580] },
+      // Fila 2: Débito en X=330
+      { str: '24-11-2026', transform: [1, 0, 0, 1, 30, 560] },
+      { str: '464873', transform: [1, 0, 0, 1, 95, 560] },
+      { str: 'COMISION TRNSF GFF + 7%', transform: [1, 0, 0, 1, 175, 560] },
+      { str: '5.00', transform: [1, 0, 0, 1, 330, 560] },
+      { str: '4,562.33', transform: [1, 0, 0, 1, 520, 560] },
+    ];
+
+    const colHints = extractSpatialDebitCreditColumnHints(spatialItems);
+    assert.equal(colHints.size, 2);
+
+    const mockPdfJsLib = {
+      GlobalWorkerOptions: { workerSrc: '' },
+      getDocument() {
+        return {
+          promise: Promise.resolve({
+            numPages: 1,
+            async getPage() {
+              return {
+                async getTextContent() {
+                  return { items: spatialItems };
+                },
+              };
+            },
+          }),
+        };
+      },
+    };
+    const mockPdfFile = {
+      name: 'Ficohsa_Estado_Cuenta_Debito_Nov2026.pdf',
+      type: 'application/pdf',
+      async arrayBuffer() {
+        return new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer;
+      },
+    };
+
+    const pdfExtracted = await extractPdfData(mockPdfFile, {
+      pdfJsLoader: async () => mockPdfJsLib,
+      renderThumbnail: false,
+    });
+    assert.equal(pdfExtracted.accountNature, 'debit');
+    assert.equal(pdfExtracted.accountType, 'bank');
+    assert.equal(pdfExtracted.currency, 'USD');
+    assert.equal(pdfExtracted.transactions.length, 2);
+    assert.equal(pdfExtracted.transactions[0].movementType, 'credit');
+    assert.equal(pdfExtracted.transactions[0].type, 'income');
+    assert.equal(pdfExtracted.transactions[0].amount, 1500);
+    assert.equal(pdfExtracted.transactions[1].movementType, 'debit');
+    assert.equal(pdfExtracted.transactions[1].type, 'expense');
+    assert.equal(pdfExtracted.transactions[1].amount, 5);
+
+    // C) Diferenciación Débito vs. Crédito en detectStatementAccountNature
+    assert.equal(
+      detectStatementAccountNature('Banco Ficohsa Resumen de cuenta Saldo Inicial Débitos Créditos Saldos').accountNature,
+      'debit'
+    );
+    assert.equal(
+      detectStatementAccountNature('TARJETA VISA DÉBITO CUENTA DE AHORRO').accountNature,
+      'debit'
+    );
+    assert.equal(
+      detectStatementAccountNature('Banco Promerica MI TARJETA PLATINUM VISA GAS/EDU Límite de Crédito Pago Mínimo').accountNature,
+      'credit'
+    );
+
+    const parsedFull = parseBankStatementTextData(ficohsaOcrGroupedText);
+    assert.equal(parsedFull.accountNature, 'debit');
+    assert.equal(parsedFull.transactions.length, 5);
+  });
+
+  it('2. sugiere categorías faltantes para los movimientos de Débito/Crédito, las crea y asocia en SmartScanModal (y automáticamente al guardar en lote o individual)', async () => {
+    const { DEFAULT_CATEGORIES } = await import('../public/js/domain/models.js');
+    const {
+      parseSmartScanText,
+      inferSmartScanCategory,
+      findMissingSuggestedCategories,
+    } = await import('../src/js/services/smartScanExtractor.js');
+    const {
+      SmartScanModal,
+      ACCOUNT_NATURE_BADGE_ID,
+      MISSING_CATEGORIES_BANNER_ID,
+      DEBIT_CREDIT_BREAKDOWN_ID,
+      renderSmartScanModalMarkup,
+      renderStatementTransactionsRowsMarkup,
+      formatAccountNatureBadgeText,
+      formatDebitCreditStatementSummary,
+      confirmAndPersistStatementBatch,
+      confirmAndPersistSmartScanTransaction,
+    } = await import('../src/js/components/SmartScanModal.js');
+
+    const baseCategories = DEFAULT_CATEGORIES.map((c) => ({ ...c }));
+
+    // 1. Verificar inferencia de categorías faltantes para conceptos del estado de cuenta Ficohsa
+    const catProv = inferSmartScanCategory(
+      'CREDITO PAGO PROVEEDORES/BNKEL',
+      '',
+      'income',
+      baseCategories
+    );
+    assert.equal(catProv.categoriaSugerida, 'Pago de Proveedores');
+    assert.equal(catProv.categoryExists, false);
+    assert.equal(catProv.needsCreation, true);
+    assert.equal(catProv.suggestedNewCategory.type, 'income');
+
+    const catTransf = inferSmartScanCategory('DEBITO TRANF GFF', '', 'expense', baseCategories);
+    assert.equal(catTransf.categoriaSugerida, 'Transferencias Bancarias');
+    assert.equal(catTransf.categoryExists, false);
+    assert.equal(catTransf.needsCreation, true);
+
+    const catComision = inferSmartScanCategory(
+      'COMISION TRNSF GFF + 7%',
+      '',
+      'expense',
+      baseCategories
+    );
+    assert.equal(catComision.categoriaSugerida, 'Comisiones Bancarias');
+    assert.equal(catComision.categoryExists, false);
+    assert.equal(catComision.needsCreation, true);
+
+    const catItbms = inferSmartScanCategory('COBRO ITBMS 7%', '', 'expense', baseCategories);
+    assert.equal(catItbms.categoriaSugerida, 'Impuestos');
+    assert.equal(catItbms.categoryExists, false);
+    assert.equal(catItbms.needsCreation, true);
+
+    // 2. Parsear estado de cuenta completo y validar lista deduplicada de categorías por crear
+    const rawFicohsaStatement = `
+Ficohsa Estado de Cuenta
+Cliente: BARAHONA ALVARADO ,MAUREEN FLOR
+Cuenta: 001- 235 - 000000010733
+Moneda: USD
+Saldo Inicial: $3,067.33
+Créditos: $3,000.00
+Débitos: $4,505.35
+Saldo Actual: $1,561.98
+Fecha No. Documento Descripción Débitos Créditos Saldos
+13-11-2026 14080099 CREDITO PAGO PROVEEDORES/BNKEL 1,500.00 4,567.33
+24-11-2026 464873 DEBITO TRANF GFF 4,500.00 67.33
+24-11-2026 464873 COMISION TRNSF GFF + 7% 5.00 62.33
+24-11-2026 37302238 COBRO ITBMS 7% 0.35 61.98
+27-11-2026 14250212 CREDITO PAGO PROVEEDORES/BNKEL 1,500.00 1,561.98
+    `;
+
+    const state = {
+      activeWorkspaceId: 'ws_ficohsa_debit',
+      accounts: [],
+      categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+      budgets: {},
+      transactions: [],
+    };
+
+    const parsed = parseSmartScanText(rawFicohsaStatement, state);
+    assert.equal(parsed.accountNature, 'debit');
+    assert.equal(parsed.statementTransactions.length, 5);
+
+    const missingCats = findMissingSuggestedCategories(parsed.statementTransactions, state.categories);
+    assert.equal(missingCats.length, 4);
+    const missingNames = missingCats.map((c) => c.name);
+    assert.ok(missingNames.includes('Pago de Proveedores'));
+    assert.ok(missingNames.includes('Transferencias Bancarias'));
+    assert.ok(missingNames.includes('Comisiones Bancarias'));
+    assert.ok(missingNames.includes('Impuestos'));
+
+    // Verificar conteo deduplicado (2 filas de "Pago de Proveedores")
+    const provMissing = missingCats.find((c) => c.name === 'Pago de Proveedores');
+    assert.equal(provMissing.matchingRowCount, 2);
+
+    // 3. Verificar markup del modal (distintivo Débito/Crédito, columna Categoría y banner de categorías sugeridas)
+    const modalHtml = renderSmartScanModalMarkup();
+    assert.ok(modalHtml.includes(`id="${ACCOUNT_NATURE_BADGE_ID}"`));
+    assert.ok(modalHtml.includes(`id="${MISSING_CATEGORIES_BANNER_ID}"`));
+    assert.ok(modalHtml.includes(`id="${DEBIT_CREDIT_BREAKDOWN_ID}"`));
+    assert.ok(modalHtml.includes('<th>Categoría</th>'));
+
+    const rowsMarkup = renderStatementTransactionsRowsMarkup(
+      parsed.statementTransactions,
+      state.categories
+    );
+    assert.ok(rowsMarkup.includes('✨ Crear: Pago de Proveedores'));
+    assert.ok(rowsMarkup.includes('✨ Crear: Comisiones Bancarias'));
+    assert.ok(rowsMarkup.includes('✨ Crear: Impuestos'));
+    assert.ok(rowsMarkup.includes('Débito (Gasto)'));
+    assert.ok(rowsMarkup.includes('Crédito (Ingreso)'));
+
+    assert.ok(
+      formatAccountNatureBadgeText('debit', 'Cuenta de Débito', 'debit', true).includes(
+        'Estado de Cuenta de Débito'
+      )
+    );
+    const dcSummary = formatDebitCreditStatementSummary(parsed.statementTransactions, 'USD');
+    assert.equal(dcSummary.creditsTotal, 3000);
+    assert.equal(dcSummary.creditsCount, 2);
+    assert.equal(dcSummary.debitsTotal, 4505.35);
+    assert.equal(dcSummary.debitsCount, 3);
+
+    // 4. Simular SmartScanModal creando y asociando las categorías sugeridas con un clic
+    const createMockEl = (id) => {
+      const classes = new Set();
+      return {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        dataset: {},
+        style: {},
+        classList: {
+          add: (...c) => c.forEach((x) => classes.add(x)),
+          remove: (...c) => c.forEach((x) => classes.delete(x)),
+          contains: (c) => classes.has(c),
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        setAttribute: () => {},
+        removeAttribute: () => {},
+      };
+    };
+    const domMap = new Map();
+    const getOrCreate = (id) => {
+      if (!domMap.has(id)) domMap.set(id, createMockEl(id));
+      return domMap.get(id);
+    };
+    const mockDoc = {
+      getElementById: (id) => getOrCreate(id),
+      querySelector: (sel) => (sel.startsWith('#') ? getOrCreate(sel.slice(1)) : null),
+      createElement: (tag) => createMockEl(tag),
+      body: { appendChild: () => {} },
+    };
+
+    const persistedCategories = [];
+    const mockFsModule = {
+      doc: (_db, ...segs) => ({ path: segs.join('/') }),
+      setDoc: async (ref, data) => {
+        persistedCategories.push({ path: ref.path, data });
+      },
+    };
+    let onCatCallbackCount = 0;
+    const modal = new SmartScanModal({
+      doc: mockDoc,
+      getState: () => state,
+      getWorkspaceId: () => 'ws_ficohsa_debit',
+      firestoreDb: { name: 'mock-db' },
+      firestoreModule: mockFsModule,
+      onCategoriesCreated: (cats) => {
+        onCatCallbackCount += cats.length;
+      },
+    });
+    modal.modalEl = createMockEl('smart-scan-dialog');
+    modal.openWithExtractedData(parsed);
+
+    assert.equal(
+      mockDoc.getElementById(ACCOUNT_NATURE_BADGE_ID).dataset.accountNature,
+      'debit'
+    );
+    assert.equal(
+      mockDoc.getElementById(MISSING_CATEGORIES_BANNER_ID).classList.contains('is-hidden'),
+      false
+    );
+    assert.ok(
+      mockDoc.getElementById('btn-accept-create-categories').textContent.includes('Crear 4 Categorías Sugeridas')
+    );
+
+    const created = await modal.handleCreateSuggestedCategories();
+    assert.equal(created.length, 4);
+    assert.equal(onCatCallbackCount, 4);
+    assert.equal(persistedCategories.length, 4);
+    assert.equal(
+      mockDoc.getElementById(MISSING_CATEGORIES_BANNER_ID).classList.contains('is-hidden'),
+      true
+    );
+    // Todas las filas ahora tienen categoryExists = true y apuntan a categorías reales en state.categories
+    for (const row of modal.statementRows) {
+      assert.equal(row.categoryExists, true);
+      assert.equal(row.needsCreation, false);
+      assert.ok(state.categories.some((c) => c.id === row.categoryId));
+    }
+
+    // 5. Verificar auto-creación al guardar en lote sin haber hecho clic previo en el banner
+    const freshState = {
+      activeWorkspaceId: 'ws_auto_cat',
+      accounts: [],
+      categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+      budgets: {},
+      transactions: [],
+    };
+    const freshParsed = parseSmartScanText(rawFicohsaStatement, freshState);
+    const batchRes = await confirmAndPersistStatementBatch({
+      extractedData: freshParsed,
+      statementRows: freshParsed.statementTransactions,
+      state: freshState,
+      createMissingAccount: true,
+    });
+    assert.equal(batchRes.saved, true);
+    assert.equal(batchRes.createdCategories.length, 4);
+    assert.equal(batchRes.savedTransactions.length, 5);
+    assert.equal(freshState.categories.some((c) => c.name === 'Comisiones Bancarias'), true);
+    assert.equal(freshState.categories.some((c) => c.name === 'Impuestos'), true);
+    assert.equal(freshState.categories.some((c) => c.name === 'Pago de Proveedores'), true);
+    assert.equal(freshState.categories.some((c) => c.name === 'Transferencias Bancarias'), true);
+
+    // 6. Verificar auto-creación para comprobante individual con categoría sugerida inexistente
+    const singleState = {
+      activeWorkspaceId: 'ws_single_cat',
+      accounts: [{ id: 'acc_1', name: 'Ficohsa USD', currency: 'USD', initialBalance: 100 }],
+      categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+      budgets: {},
+      transactions: [],
+    };
+    const singleRes = await confirmAndPersistSmartScanTransaction({
+      extractedData: {
+        fecha: '2026-11-24',
+        comercio: 'COBRO ITBMS 7%',
+        monto: 0.35,
+        moneda: 'USD',
+        tipoDocumento: 'Comprobante de Débito (Gasto)',
+        accountId: 'acc_1',
+      },
+      state: singleState,
+    });
+    assert.equal(singleRes.saved, true);
+    assert.equal(singleRes.createdCategories.length, 1);
+    assert.equal(singleRes.createdCategories[0].name, 'Impuestos');
+    assert.equal(singleRes.transaction.categoryId, singleRes.createdCategories[0].id);
+  });
+});
+
+// ============================================================================
+// 41. Entrenador de Formatos Bancarios (Crear Cuentas + Estados de Cuenta) y
+//     11 Formatos Reales Pre-Entrenados (BAC CSV/TXT/PDF + 6 Bancos HN)
+// ============================================================================
+describe('41. Entrenador de Formatos Bancarios (formatTrainer.js / FormatTrainerModal.js) y Formatos Reales Pre-Entrenados', () => {
+  it('1. parsea los 3 formatos reales de Estado de Cuenta BAC Credomatic (CSV, TXT con pipes y PDF) con doble moneda HNL/USD y pagos negativos como Crédito', async () => {
+    const {
+      parseBacCreditCardStructuredStatement,
+      parseBankStatementTextData,
+    } = await import('../src/js/services/bankParsers.js');
+    const {
+      parseSmartScanText,
+    } = await import('../src/js/services/smartScanExtractor.js');
+
+    // A) BAC CSV
+    const bacCsv = `Pro000000000000duct, Name, Date, Minimum payment/due date, Minimum payment/ Local Amount, Minimum Payment / Dollars Amount, Cash payment/Due date, Cash payment / Local amount, Cash payment / Dollar amount 
+5140-00**-****-2869, MAUREEN/BARAHONA ALVARADO, 15/11/2026, 07/12/2026, 100.00, 5.00, , 5976.64, 26.27 
+Date, , Local, Dollars 
+, Previous balance, 0.00, 225.90 
+, MAUREEN/BARAHONA ALVARADO, 0.00, 0.00 
+16/10/2026, EXTRA POS 12M MATRICULA VCUOTA: 01/1, 1255.70, 0.00 
+20/10/2026, CINEPOLIS ALTARA EC CYBERSOUSE     22:35, 756.00, 0.00 
+01/11/2026, SU PAGO RECIBIDO GRACIAS, 0.00, -225.90 
+01/11/2026, GOOGLE *CLOUD ZCSF8S  6502530000   20:19, 0.00, 0.29 
+02/11/2026, GOOGLE *YOUTUBEPREMIUM8889867944  \\U, 0.00, 15.99 
+08/11/2026, DIUNSA LOS PROCERES, 894.17, 0.00 
+, TASA DE INTERES   ANUAL, 0.00, 0.00 
+, PUNTOS PUNTOS BAC, 0.00, 0.00 
+CURRENT Interest MONTH/LOCAL, CURRENT Interest MONTH/DOLLARS, Balance at cut-off /Local, Balance at cut-off /Dollars 
+0.00, 0.00, 5976.64, 26.27`;
+
+    const csvParsed = parseBacCreditCardStructuredStatement(bacCsv);
+    assert.equal(csvParsed.matched, true);
+    assert.equal(csvParsed.formatVariant, 'bac_csv');
+    assert.equal(csvParsed.header.bankName, 'BAC Credomatic');
+    assert.equal(csvParsed.header.accountNumber, '5140-00**-****-2869');
+    assert.equal(csvParsed.header.accountNature, 'credit');
+    assert.equal(csvParsed.header.cutoffDate, '2026-11-15');
+    assert.equal(csvParsed.header.paymentDueDate, '2026-12-07');
+    assert.equal(csvParsed.transactions.length, 6);
+
+    const paymentRow = csvParsed.transactions.find((t) => t.concept.includes('SU PAGO RECIBIDO'));
+    assert.equal(paymentRow.type, 'income');
+    assert.equal(paymentRow.movementType, 'credit');
+    assert.equal(paymentRow.currency, 'USD');
+    assert.equal(paymentRow.amount, 225.9);
+
+    const ytRow = csvParsed.transactions.find((t) => t.concept.includes('YOUTUBEPREMIUM'));
+    assert.equal(ytRow.type, 'expense');
+    assert.equal(ytRow.currency, 'USD');
+    assert.equal(ytRow.amount, 15.99);
+
+    // B) BAC TXT delimitado por pipes `|`
+    const bacPipeTxt = `Pro000000000000duct |  Name                      |  Date       |  Minimum payment/due date |  Minimum payment/ Local Amount |  Minimum Payment / Dollars Amount |  Cash payment/Due date |  Cash payment / Local amount |  Cash payment / Dollar amount
+====================================================================================================================================================
+5491-50**-****-0618 |  MAUREEN/BARAHONA ALVARADO |  15/11/2026 |  07/12/2026               |  1,688.00                      |  165.00                           |                        |  27,591.62                   |  171.49                      
+Date                 |                                                                 |            Local |          Dollars 
+                     |  Previous balance                                               |        30,957.94 |            11.49 
+15/10/2026           |  PRICE SMART  TEGA                                              |           252.29 |             0.00 
+16/10/2026           |  SEGUROS CREFISA EXT12M   CUOTA: 11/1                           |         1,249.10 |             0.00 
+22/10/2026           |  SU PAGO RECIBIDO GRACIAS                                       |       -10,000.00 |             0.00 
+01/11/2026           |  UMAPS CA 3260070021                23:07                       |           298.47 |             0.00 
+01/11/2026           |  SU PAGO RECIBIDO GRACIAS                                       |             0.00 |           -11.49 
+04/11/2026           |  VALOR DE TARJETA TITULAR                                       |             0.00 |           160.00 
+04/11/2026           |  TASA DE SEGURIDAD D.166-2011                                   |           700.00 |             0.00 
+12/11/2026           |  FUNDAUNAH                                                      |           168.23 |             0.00`;
+
+    const txtSmart = parseSmartScanText(bacPipeTxt, {});
+    assert.equal(txtSmart.bankName, 'BAC Credomatic');
+    assert.equal(txtSmart.accountNature, 'credit');
+    assert.equal(txtSmart.statementTransactions.length, 8);
+    assert.equal(
+      txtSmart.statementTransactions.filter((t) => t.type === 'income').length,
+      2
+    );
+    const tasaRow = txtSmart.statementTransactions.find((t) => t.comercio.includes('TASA DE SEGURIDAD'));
+    assert.equal(tasaRow.categoriaSugerida, 'Impuestos');
+    const cardFeeRow = txtSmart.statementTransactions.find((t) => t.comercio.includes('VALOR DE TARJETA'));
+    assert.equal(cardFeeRow.categoriaSugerida, 'Comisiones Bancarias');
+    assert.equal(cardFeeRow.moneda, 'USD');
+
+    // C) BAC PDF ("Transacciones del periodo")
+    const bacPdfText = `Página # 1
+Transacciones del periodo
+Producto: 3777-43**-****-3244 Nombre: MAUREEN/BARAHONA ALVARADO Fecha de corte: 15/11/2026
+Pago Mínimo/Fecha límite: 07/12/2026 Pago Mínimo/Monto Local: 195.00 Pago Mínimo/Monto Dólares: 0.00
+Pago Contado/Fecha limite: Pago Contado/Monto Local: 11729.07 Pago Contado/Monto Dólares: 0.00
+Fecha Concepto Local Dólares
+Previous balance 7826.46 0.00
+17/10/2026 INDUFESA 327.57 0.00
+01/11/2026 SU PAGO RECIBIDO GRACIAS -7826.46 0.00
+01/11/2026 ENEE PAGOS X INTERNET PI 27622 08:43 1155.11 0.00
+13/11/2026 ASISTENCIA FUNERARIA CAI 1-P6AB-23 11:21 269.38 0.00
+Saldo Al Corte/Local: 11729.07 Saldo Al Corte/Dólares: 0.00`;
+
+    const pdfParsed = parseBankStatementTextData(bacPdfText);
+    assert.equal(pdfParsed.bankName, 'BAC Credomatic');
+    assert.equal(pdfParsed.accountName, 'Tarjeta AMEX BAC');
+    assert.equal(pdfParsed.accountNumber, '3777-43**-****-3244');
+    assert.equal(pdfParsed.transactions.length, 4);
+    assert.equal(pdfParsed.transactions[1].type, 'income');
+    assert.equal(pdfParsed.transactions[1].amount, 7826.46);
+  });
+
+  it('2. extrae cuentas de los 6 formatos reales de bancos hondureños (Ficohsa, Davivienda, Promerica, Occidente, Atlántida y Banpaís)', async () => {
+    const { parseMultiProductBankText } = await import('../src/js/services/ocrExtractor.js');
+
+    // 1. Ficohsa Web (4 cuentas de ahorro HN/PA)
+    const ficohsaWeb = `Ficohsa Todos mis productos Todas las monedas
+CUENTA DE AHORROS
+Planilla -NO USAR
+Honduras | MAUREEN FLOR BARAHONA
+200011910709
+Saldo total HNL 0.00 Saldo en reserva HNL 0.00 Saldo pignorado HNL 0.00 Saldo disponible HNL 0.00
+CUENTA DE AHORROS
+Personaliza
+Honduras | MAUREEN FLOR BARAHONA
+200017565574
+Saldo total USD 44.50 Saldo disponible USD 44.50
+CUENTA DE AHORROS
+Personaliza
+Panamá | MAUREEN FLOR BARAHONA
+00123510733
+Saldo total USD 1,561.98 Saldo disponible USD 1,561.98
+CUENTA DE AHORROS
+Personaliza
+Honduras | MAUREEN FLOR BARAHONA
+200021559589
+Saldo total HNL 4,207.18 Saldo disponible HNL 4,207.18`;
+    const ficRes = parseMultiProductBankText(ficohsaWeb);
+    assert.equal(ficRes.bankName, 'Banco Ficohsa');
+    assert.equal(ficRes.accountsList.length, 4);
+    assert.equal(ficRes.accountsList[2].accountNumber, '00123510733');
+    assert.equal(ficRes.accountsList[2].currency, 'USD');
+    assert.equal(ficRes.accountsList[2].currentBalance, 1561.98);
+    assert.equal(ficRes.accountsList[3].currentBalance, 4207.18);
+
+    // 2. Davivienda Web ("Mis productos")
+    const davWeb = `DAVIVIENDA Mis productos
+Cuentas de ahorro
+TIPO ALIAS FAVORITO N° CUENTA SALDO DISPONIBLE
+Cuenta de Inversion S/Libreta BARAHONA MAUREE 1012048029 LPS 2,621.61
+INVERSION TRADICIONAL BARAHONA MAUREE 1780081039 LPS 5,746.06
+Dabuenavida
+PTM DABUENAVIDA T/CAPITALIZACI BARAHONA MAUREE 14/01/2027 LPS 0.00 LPS 46,469.90
+Préstamos
+AUTO 0 PAGO HNL 2M/GRACIA BARAHONA MAUREEN 1533044617 17/12/2026 LPS 12,636.34 LPS 260,769.73`;
+    const davRes = parseMultiProductBankText(davWeb);
+    assert.equal(davRes.bankName, 'Davivienda');
+    assert.equal(davRes.accountsList.length, 4);
+    assert.equal(davRes.accountsList[2].currentBalance, 46469.9);
+    assert.equal(davRes.accountsList[3].productType, 'Préstamo');
+    assert.equal(davRes.accountsList[3].currentBalance, 260769.73);
+
+    // 3. Banco Promerica Web ("RESUMEN DE PRODUCTOS")
+    const promWeb = `Banco Promerica BANCA DE PERSONAS RESUMEN DE PRODUCTOS
+Cuentas de cheques y ahorros
+10000000206587 Cuenta de Ahorros Personal (Lempiras) Ahorros Lempiras 8,867.10 8,867.10
+Tarjetas de crédito y débito
+Visa ****-7898 MI TARJETA PLATINUM VISA GAS/EDU Inactiva 0.00 -0.40 188,955.77 7,020.40
+Préstamos
+58783 FONDOS RAP HIPOTECARIO Lempiras 500,000.00 298,736.32`;
+    const promRes = parseMultiProductBankText(promWeb);
+    assert.equal(promRes.bankName, 'Banco Promerica');
+    assert.equal(promRes.accountsList.length, 3);
+    assert.equal(promRes.accountsList[0].currentBalance, 8867.1);
+    assert.equal(promRes.accountsList[1].isCreditCard, true);
+    assert.equal(promRes.accountsList[1].status, 'Inactiva');
+    assert.equal(promRes.accountsList[2].isLoan, true);
+    assert.equal(promRes.accountsList[2].currentBalance, 298736.32);
+
+    // 4. Banco de Occidente Móvil
+    const occMobile = `Buenas tardes, Maureen
+Cuentas Personales
+Cuenta de Ahorros
+Cuenta: 21-443-008539-0 L 7,100.15`;
+    const occRes = parseMultiProductBankText(occMobile);
+    assert.equal(occRes.bankName, 'Banco de Occidente');
+    assert.equal(occRes.accountsList.length, 1);
+    assert.equal(occRes.accountsList[0].currentBalance, 7100.15);
+
+    // 5. Banco Atlántida Móvil
+    const atlMobile = `Banco Atlántida
+Cuentas principales
+CTA DE AHORROS REGULAR ATL MAS FACIL / L 3,973.65 LPS
+13320161733`;
+    const atlRes = parseMultiProductBankText(atlMobile);
+    assert.equal(atlRes.bankName, 'Banco Atlántida');
+    assert.equal(atlRes.accountsList.length, 1);
+    assert.equal(atlRes.accountsList[0].accountNumber, '13320161733');
+    assert.equal(atlRes.accountsList[0].currentBalance, 3973.65);
+
+    // 6. Banpaís BP Móvil
+    const bpMobile = `Cuentas Favoritas Todas Tarjetas
+Págamelo Easy Soft Token Extra-financiamiento Solicitud de Productos
+AHORRO
+213130058771
+BARAHONA ALVARADO MAUREEN FLOR
+L 1,795.16
+Saldo disponible`;
+    const bpRes = parseMultiProductBankText(bpMobile);
+    assert.equal(bpRes.bankName, 'Banpaís (Banco del País)');
+    assert.equal(bpRes.accountsList.length, 1);
+    assert.equal(bpRes.accountsList[0].accountNumber, '213130058771');
+    assert.equal(bpRes.accountsList[0].currentBalance, 1795.16);
+  });
+
+  it('3. permite subir archivos de muestra, analizar campos, entrenar y persistir formatos personalizados y reutilizarlos automáticamente', async () => {
+    const fs = await import('node:fs/promises');
+    const {
+      FORMAT_PURPOSES,
+      PRETRAINED_BANK_FORMATS,
+      listAllTrainedFormats,
+      analyzeSampleFileForTraining,
+      trainAndSaveCustomFormat,
+      matchTrainedFormat,
+      deleteCustomTrainedFormat,
+      exportTrainedFormatsJson,
+    } = await import('../src/js/services/formatTrainer.js');
+    const {
+      renderFormatTrainerModalMarkup,
+      renderTrainedFormatsListMarkup,
+      renderTrainerAnalysisPreviewMarkup,
+    } = await import('../src/js/components/FormatTrainerModal.js');
+
+    const memStore = new Map();
+    const mockStorage = {
+      getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+      setItem: (k, v) => memStore.set(k, String(v)),
+    };
+
+    assert.equal(PRETRAINED_BANK_FORMATS.length, 11);
+    assert.equal(
+      listAllTrainedFormats({ purpose: FORMAT_PURPOSES.ACCOUNT_CREATION, storage: mockStorage }).length,
+      6
+    );
+    assert.equal(
+      listAllTrainedFormats({ purpose: FORMAT_PURPOSES.BANK_STATEMENT, storage: mockStorage }).length,
+      5
+    );
+
+    // Analizar un archivo CSV simulado de BAC y verificar reconocimiento automático
+    const mockCsvFile = {
+      name: 'bac_nov_2026.csv',
+      type: 'text/csv',
+      async text() {
+        return `Pro000000000000duct, Name, Date, Minimum payment/due date, Minimum payment/ Local Amount, Minimum Payment / Dollars Amount, Cash payment/Due date, Cash payment / Local amount, Cash payment / Dollar amount
+5140-00**-****-2869, MAUREEN/BARAHONA ALVARADO, 15/11/2026, 07/12/2026, 100.00, 5.00, , 5976.64, 26.27
+Date, , Local, Dollars
+08/11/2026, DIUNSA LOS PROCERES, 894.17, 0.00`;
+      },
+    };
+    const csvAnalysis = await analyzeSampleFileForTraining(mockCsvFile, { storage: mockStorage });
+    assert.equal(csvAnalysis.purpose, FORMAT_PURPOSES.BANK_STATEMENT);
+    assert.equal(csvAnalysis.alreadyTrained, true);
+    assert.equal(csvAnalysis.bankName, 'BAC Credomatic');
+    assert.equal(csvAnalysis.previewTransactions.length, 1);
+
+    // Entrenar un formato personalizado nuevo para un banco cooperativo
+    const customSave = await trainAndSaveCustomFormat(
+      {
+        purpose: FORMAT_PURPOSES.ACCOUNT_CREATION,
+        bankName: 'Cooperativa Sagrada Familia',
+        formatLabel: 'Sagrada Familia Web — Aportaciones y Ahorros',
+        country: 'HN',
+        accountNature: 'debit',
+        fileFormat: 'pdf',
+        fingerprintKeywords: ['Sagrada Familia', 'Aportaciones', 'Ahorro Retirable'],
+        fieldMappings: {
+          accountNumber: 'Columna No. Afiliado / Cuenta',
+          currency: 'HNL (Lempiras)',
+          balance: 'Columna Saldo Total',
+        },
+        rawText: 'Cooperativa Sagrada Familia Aportaciones Ahorro Retirable 445566 L 12,500.00',
+      },
+      { storage: mockStorage }
+    );
+    assert.equal(customSave.saved, true);
+    assert.equal(customSave.trainedFormat.isPretrained, false);
+
+    // Verificar que al volver a subir un archivo de ese banco, el formato ya está entrenado y reconocido
+    const matchRes = matchTrainedFormat(
+      'Cooperativa Sagrada Familia Estado de Aportaciones y Ahorro Retirable 445566',
+      { purpose: FORMAT_PURPOSES.ACCOUNT_CREATION, storage: mockStorage }
+    );
+    assert.equal(matchRes.matched, true);
+    assert.equal(matchRes.format.bankName, 'Cooperativa Sagrada Familia');
+
+    // Verificar renderizado de UI del modal y exportación JSON
+    const allFormats = listAllTrainedFormats({ storage: mockStorage });
+    assert.equal(allFormats.length, 12);
+    const modalHtml = renderFormatTrainerModalMarkup(allFormats);
+    assert.ok(modalHtml.includes('id="format-trainer-form"'));
+    assert.ok(modalHtml.includes('🎓 Guardar y Entrenar Formato'));
+    assert.ok(renderTrainedFormatsListMarkup(allFormats).includes('Cooperativa Sagrada Familia'));
+    assert.ok(renderTrainerAnalysisPreviewMarkup(csvAnalysis).includes('DIUNSA LOS PROCERES'));
+    assert.ok(exportTrainedFormatsJson({ storage: mockStorage }).includes('pisto.trained_formats.v1'));
+
+    // Limpieza del formato personalizado
+    assert.equal(deleteCustomTrainedFormat(customSave.trainedFormat.id, { storage: mockStorage }), true);
+
+    // Cero console.log en los nuevos módulos
+    for (const rel of [
+      '../src/js/services/formatTrainer.js',
+      '../src/js/components/FormatTrainerModal.js',
+    ]) {
+      const code = await fs.readFile(new URL(rel, import.meta.url), 'utf8');
+      const stripped = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+      assert.equal(stripped.includes('console.log('), false);
+    }
+  });
+});
+
+
+

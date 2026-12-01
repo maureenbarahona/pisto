@@ -146,6 +146,11 @@ import {
   confirmAndPersistSmartScanTransaction,
 } from './ui/smartScanModal.js';
 import {
+  FormatTrainerModal,
+  FORMAT_TRAINER_MODAL_ID,
+  renderFormatTrainerModalMarkup,
+} from './ui/formatTrainerModal.js';
+import {
   AI_COACH_CTA_BUTTON_ID,
   AI_COACH_CTA_LABEL,
   AI_TECHNICAL_DETAILS_ID,
@@ -1514,6 +1519,11 @@ export class FinanceAppController {
       firestoreModule: this.authService?.firestoreModule || null,
       recordTransactionFn: (txInput) => this.recordWorkspaceTransaction(txInput),
       showToast: (msg) => this.showToast(msg),
+      onCategoriesCreated: (createdCategories) => {
+        if (!Array.isArray(createdCategories) || createdCategories.length === 0) return;
+        this.repo.saveState(this.state);
+        this.renderAll();
+      },
       onMultiRowStatementDetected: async (file) => {
         this.showToast(
           '📄 Estado de Cuenta PDF con múltiples filas detectado. Abriendo conciliador...'
@@ -1546,6 +1556,15 @@ export class FinanceAppController {
       },
     });
     this.smartScanModal.ensureDialogElement();
+
+    this.formatTrainerModal = new FormatTrainerModal({
+      doc: document,
+      storage: typeof localStorage !== 'undefined' ? localStorage : null,
+      firestoreDb: this.authService?.db || null,
+      firestoreModule: this.authService?.firestoreModule || null,
+      showToast: (msg) => this.showToast(msg),
+    });
+    this.formatTrainerModal.ensureDialogElement();
 
     this.transactionsView = new TransactionsView({
       doc: document,
@@ -2123,6 +2142,10 @@ export class FinanceAppController {
         if (!actionEl.dataset.smartScanBound) {
           document.getElementById(SMART_SCAN_FILE_INPUT_ID)?.click();
         }
+      } else if (action === 'open-format-trainer') {
+        const purpose = actionEl.dataset.trainerPurpose || 'bank_statement';
+        const tab = actionEl.dataset.trainerTab || 'train';
+        this.formatTrainerModal?.open({ purpose, tab });
       } else if (action === 'smart-parse-ai') {
         this.handleGenkitSmartParse();
       } else if (action === 'generate-ai-insights') {

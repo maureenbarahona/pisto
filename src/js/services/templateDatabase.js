@@ -201,6 +201,44 @@ export const DEFAULT_HONDURAN_DOCUMENT_TEMPLATES = Object.freeze([
       updatedAt: '2026-10-22T00:00:00.000Z',
     }),
   }),
+  Object.freeze({
+    id: 'hn_banco_ficohsa_debit_statement',
+    templateId: 'hn_banco_ficohsa_debit_statement',
+    country: 'HN',
+    docType: DOCUMENT_TEMPLATE_TYPES.BANK_STATEMENT,
+    institutionName: 'Banco Ficohsa',
+    matchingRules: Object.freeze({
+      fingerprintKeywords: Object.freeze([
+        'Ficohsa',
+        'www.ficohsa.pa',
+        'Resumen de cuenta',
+        'Detalle de los movimientos',
+        'Saldo Inicial',
+        'Débitos',
+        'Créditos',
+        'Saldos',
+        'DEBITO TRANF GFF',
+        'COBRO ITBMS 7%',
+      ]),
+      headerRegexPatterns: Object.freeze({
+        accountNumber:
+          '(?:Cuenta|CUENTA|N[°ºo.]*)[ \\t]*[:#-]?[ \\t]*(\\d[\\d\\s-]{3,28}\\d)|\\b(\\d{3}\\s*-\\s*\\d{3}\\s*-\\s*\\d{6,14})\\b',
+        owner:
+          '(?:Cliente|CLIENTE|TITULAR|NOMBRE)[ \\t]*[:.-]?[ \\t]*([A-ZÁÉÍÓÚÑ]{2,}(?:[ \\t,]+[A-ZÁÉÍÓÚÑ]{2,}){1,4})',
+        currency: '\\bMONEDA[ \\t]*[:.-]?[ \\t]*(USD|HNL|LPS)\\b|\\b(USD|US\\$|HNL|LPS)\\b',
+        currentBalance:
+          '(?:Saldo[ \\t]+Actual|SALDO[ \\t]+ACTUAL)[ \\t]*[:.-]?[ \\t]*(?:\\r?\\n[ \\t]*)?(?:L\\.?|LPS|HNL|USD|\\$)?[ \\t]*(\\d{1,3}(?:,\\d{3})*\\.\\d{2}|\\d+\\.\\d{2})',
+      }),
+      lineItemRegexPattern:
+        '(\\d{1,2}[-/]\\d{1,2}[-/]\\d{2,4})(?:\\s+\\d{4,14})?\\s+([A-ZÁÉÍÓÚÑ0-9][A-ZÁÉÍÓÚÑ0-9\\s.,/*#_+&%()-]{2,75}?)\\s+(?:L\\.?|LPS|HNL|USD|\\$)?\\s*(\\d{1,3}(?:,\\d{3})*\\.\\d{2}|\\d+\\.\\d{2})',
+    }),
+    metadata: Object.freeze({
+      accuracyScore: 0.996,
+      sampleCount: 15,
+      version: 1,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }),
+  }),
 ]);
 
 export const DEFAULT_DOCUMENT_TEMPLATES = DEFAULT_HONDURAN_DOCUMENT_TEMPLATES;

@@ -52,7 +52,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/src/css/styles.css" />
+  <link rel="stylesheet" href="./src/css/styles.css" />
 </head>
 <body>
   <a href="#main-workspace" class="skip-to-content-link">Saltar al contenido principal</a>
@@ -364,6 +364,16 @@
             </button>
             <button
               type="button"
+              id="btn-train-account-format"
+              class="btn-secondary"
+              data-action="open-format-trainer"
+              data-trainer-purpose="account_creation"
+              aria-label="Subir y entrenar formatos de archivos para crear cuentas"
+            >
+              🎓 Entrenar Formatos
+            </button>
+            <button
+              type="button"
               id="btn-new-account"
               class="btn-primary"
               data-action="open-account-modal"
@@ -391,7 +401,7 @@
               <input
                 type="file"
                 id="smart-scan-file-input"
-                accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf"
+                accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
                 class="sr-only"
               />
               <button
@@ -400,6 +410,14 @@
                 class="btn-primary"
                 data-action="trigger-smart-scan"
               >📷 Escanear Documento / PDF</button>
+              <button
+                type="button"
+                id="btn-train-statement-format"
+                class="btn-secondary"
+                data-action="open-format-trainer"
+                data-trainer-purpose="bank_statement"
+                aria-label="Subir y entrenar formatos de estados de cuenta"
+              >🎓 Entrenar Formatos</button>
             </div>
           </div>
 
@@ -1400,7 +1418,7 @@
           <input
             type="file"
             id="smart-scan-modal-file-input"
-            accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf"
+            accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
             class="sr-only"
           />
           <div id="smart-scan-thumbnail-container" class="smart-scan-thumbnail-container">
@@ -1435,6 +1453,12 @@
         </div>
 
         <div class="voucher-fields-column">
+          <div
+            id="smart-scan-account-nature-badge"
+            class="smart-scan-nature-badge is-hidden"
+            aria-live="polite"
+          ></div>
+
           <div id="smart-scan-tax-summary" class="voucher-tax-summary is-hidden"></div>
 
           <!-- Banner de creación dinámica cuando la cuenta identificada no existe en Firestore -->
@@ -1466,6 +1490,36 @@
                 class="btn-secondary btn-sm"
                 data-action="cancel-create-account"
               >Cancelar</button>
+            </div>
+          </div>
+
+          <!-- Banner de sugerencia y creación dinámica de categorías faltantes -->
+          <div
+            id="smart-scan-missing-categories-banner"
+            class="smart-scan-missing-categories-banner is-hidden"
+            role="region"
+            aria-label="Categorías sugeridas por crear"
+          >
+            <strong id="smart-scan-missing-categories-title" style="display: block; font-size: 0.84rem; color: var(--color-brand, #10b981); margin-bottom: 0.25rem;">
+              ✨ Categorías sugeridas que aún no existen en tu espacio
+            </strong>
+            <p id="smart-scan-missing-categories-message" style="font-size: 0.77rem; color: var(--text-secondary); margin: 0 0 0.55rem 0;">
+              Puedes crearlas y asociarlas automáticamente a los movimientos detectados.
+            </p>
+            <div id="smart-scan-missing-categories-list" class="smart-scan-category-chips"></div>
+            <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.6rem;">
+              <button
+                type="button"
+                id="btn-accept-create-categories"
+                class="btn-primary btn-sm"
+                data-action="accept-create-categories"
+              >✨ Crear Categorías Sugeridas y Asociar</button>
+              <button
+                type="button"
+                id="btn-dismiss-create-categories"
+                class="btn-secondary btn-sm"
+                data-action="dismiss-create-categories"
+              >Omitir</button>
             </div>
           </div>
 
@@ -1594,12 +1648,18 @@
                     <th scope="col">Concepto/Comercio</th>
                     <th scope="col">Monto</th>
                     <th scope="col">Tipo (Ingreso/Gasto)</th>
+                    <th scope="col">Categoría</th>
                     <th scope="col" style="text-align: center;">Acción</th>
                   </tr>
                 </thead>
                 <tbody id="smart-scan-statement-tbody"></tbody>
               </table>
             </div>
+            <div
+              id="smart-scan-debit-credit-breakdown"
+              class="smart-scan-debit-credit-breakdown is-hidden"
+              aria-live="polite"
+            ></div>
           </div>
         </div>
       </div>

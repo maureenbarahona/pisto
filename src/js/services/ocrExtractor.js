@@ -108,7 +108,7 @@ export function classifyBankProductType(rawTypeOrLine = '', accountNumber = '') 
   const digits = String(accountNumber || '').replace(/\D+/g, '');
 
   if (
-    /\b(?:pr[eé]stamo|prestamos|cr[eé]dito\s+hipotecario|cr[eé]dito\s+personal|cr[eé]dito\s+fiduciario|cr[eé]dito\s+veh[ií]culo|cr[eé]dito\s+automotriz|extrafinanciamiento|financiamiento|hipoteca|loan)\b/i.test(
+    /\b(?:pr[eé]stamo|prestamos|cr[eé]dito\s+hipotecario|cr[eé]dito\s+personal|cr[eé]dito\s+fiduciario|cr[eé]dito\s+veh[ií]culo|cr[eé]dito\s+automotriz|extrafinanciamiento|financiamiento|hipoteca|hipotecario|fondos\s+rap|auto\s+0\s+pago|loan)\b/i.test(
       combined
     )
   ) {
@@ -289,12 +289,17 @@ function matchCanonicalBankFromString(text) {
     lower.includes('banpais') ||
     lower.includes('banpaís') ||
     lower.includes('banco del pais') ||
-    lower.includes('banco del país')
+    lower.includes('banco del país') ||
+    lower.includes('pagamelo easy') ||
+    lower.includes('págamelo easy') ||
+    (lower.includes('soft token') && lower.includes('solicitud de productos'))
   ) {
     return 'Banpaís (Banco del País)';
   }
-  if (lower.includes('occidente')) return 'Banco de Occidente';
-  if (lower.includes('davivienda')) return 'Davivienda';
+  if (lower.includes('occidente') || /\b21-\d{3}-\d{6}-\d\b/.test(lower)) {
+    return 'Banco de Occidente';
+  }
+  if (lower.includes('davivienda') || lower.includes('dabuenavida')) return 'Davivienda';
   if (lower.includes('lafise')) return 'Banco Lafise';
   if (lower.includes('banrural')) return 'Banrural';
   if (lower.includes('banhcafe') || lower.includes('banhcafé')) {
@@ -831,7 +836,266 @@ export function parseMultiProductBankText(rawText, options = {}) {
     }
   };
 
-  for (let i = 0; i < lines.length; i += 1) {
+  // --- Parsers especializados para los 6 formatos bancarios entrenados ---
+  // 1) Banco Ficohsa Web (Interbanca: múltiples tarjetas "CUENTA DE AHORROS" con Saldo total / Saldo disponible)
+  if (
+    /CUENTA\s+DE\s+AHORROS/i.test(cleanedText) &&
+    /Saldo\s+disponible/i.test(cleanedText) &&
+    (/Saldo\s+en\s+reserva/i.test(cleanedText) || /Saldo\s+pignorado/i.test(cleanedText) || /Todos\s+mis\s+productos/i.test(cleanedText))
+  ) {
+    const ficohsaBlocks = cleanedText.split(/(?=CUENTA\s+DE\s+AHORROS\b)/i).filter((b) =>
+      /CUENTA\s+DE\s+AHORROS/i.test(b)
+    );
+    for (const block of ficohsaBlocks) {
+      const accNumMatch = block.match(/\b(\d{9,16})\b/);
+      if (!accNumMatch) continue;
+      const accNum = accNumMatch[1];
+      const dispMatch = block.match(
+        /Saldo\s+disponible[\s\S]{0,40}?(HNL|USD|LPS)\s*(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/i
+      );
+      const fallbackAmt = extractAmountsFromStr(block);
+      const chosenAmt = dispMatch
+        ? {
+            currency: normalizeTemplateCurrency(dispMatch[1], targetCountry),
+            balance: sanitizeNumericAmount(dispMatch[2]),
+          }
+        : fallbackAmt[fallbackAmt.length - 1] || { currency: 'HNL', balance: 0 };
+      const blockLines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const aliasLine =
+        blockLines.find(
+          (l) =>
+            !/^(?:CUENTA\s+DE\s+AHORROS|Saldo|HNL|USD|Honduras|Panam[aá]|\d{8,})/i.test(l) &&
+            l.length >= 3 &&
+            l.length <= 42
+        ) || 'Personaliza';
+      const countryTag = /\bPanam[aá]\b/i.test(block)
+        ? ' (Panamá)'
+        : /\bHonduras\b/i.test(block)
+          ? ' (Honduras)'
+          : '';
+      addAccountEntry({
+        bankName: 'Banco Ficohsa',
+        accountType: `Cuenta de Ahorros · ${aliasLine}${countryTag}`,
+        productType: BANK_PRODUCT_TYPES.SAVINGS,
+        accountNumber: accNum,
+        currency: chosenAmt.currency,
+        currentBalance: chosenAmt.balance,
+        isCreditCard: false,
+        isLoan: false,
+      });
+    }
+  }
+
+  // 2) Banco Davivienda Web ("Mis productos": Cuentas de ahorro, Dabuenavida y Préstamos)
+  if (
+    accountsList.length === 0 &&
+    (/DAVIVIENDA/i.test(cleanedText) || /Dabuenavida/i.test(cleanedText)) &&
+    (/Cuentas\s+de\s+ahorro/i.test(cleanedText) || /Dabuenavida/i.test(cleanedText) || /Pr[eé]stamos/i.test(cleanedText))
+  ) {
+    let davSection = 'Ahorro';
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const l = lines[idx];
+      if (/^Cuentas\s+de\s+ahorro\b/i.test(l)) {
+        davSection = 'Ahorro';
+        continue;
+      }
+      if (/^Dabuenavida\b/i.test(l)) {
+        davSection = 'Dabuenavida';
+        continue;
+      }
+      if (/^Pr[eé]stamos\b/i.test(l)) {
+        davSection = 'Préstamo';
+        continue;
+      }
+      if (/^(?:TIPO|ALIAS|N°|SALDO|VENCIMIENTO|CUOTA|Mis\s+productos)/i.test(l)) continue;
+
+      const davAmtMatches = [
+        ...l.matchAll(/(LPS|HNL|USD|US\$|\$|L\.?)\s*(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/gi),
+      ].map((m) => ({
+        rawMatch: m[0],
+        currency: normalizeTemplateCurrency(m[1], targetCountry),
+        balance: sanitizeNumericAmount(m[2]),
+      }));
+      const amts = davAmtMatches.length > 0 ? davAmtMatches : extractAmountsFromStr(l);
+      if (amts.length === 0) continue;
+      // En Davivienda el saldo real/acumulado siempre es la última columna numérica (después de CUOTA)
+      const finalAmt = amts[amts.length - 1];
+      const numMatch = l.match(/\b(\d{8,14})\b/);
+      let label = l;
+      for (const a of amts) label = label.replace(a.rawMatch, ' ');
+      label = label
+        .replace(/\b\d{8,14}\b/g, ' ')
+        .replace(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/g, ' ')
+        .replace(/\bBARAHONA\s+MAUREE[N]?\b/gi, ' ')
+        .replace(/[|]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const isLoanRow = davSection === 'Préstamo' || /AUTO\s+0\s+PAGO|PR[EÉ]STAMO/i.test(label);
+      addAccountEntry({
+        bankName: 'Davivienda',
+        accountType: label || (isLoanRow ? 'Préstamo Davivienda' : 'Cuenta Davivienda'),
+        productType: isLoanRow ? BANK_PRODUCT_TYPES.LOAN : BANK_PRODUCT_TYPES.SAVINGS,
+        accountNumber: numMatch ? numMatch[1] : davSection === 'Dabuenavida' ? 'DABUENAVIDA' : '',
+        currency: finalAmt.currency,
+        currentBalance: finalAmt.balance,
+        isCreditCard: false,
+        isLoan: isLoanRow,
+      });
+    }
+  }
+
+  // 3) Banco Promerica Web ("RESUMEN DE PRODUCTOS": Cuentas de cheques y ahorros, Tarjetas y Préstamos)
+  if (
+    accountsList.length === 0 &&
+    /PROMERICA/i.test(cleanedText) &&
+    (/Cuentas\s+de\s+cheques\s+y\s+ahorros/i.test(cleanedText) ||
+      /Deuda\s+real\s+LPS/i.test(cleanedText) ||
+      /FONDOS\s+RAP/i.test(cleanedText))
+  ) {
+    let promSection = 'Ahorro';
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const l = lines[idx];
+      if (/Cuentas\s+de\s+cheques\s+y\s+ahorros/i.test(l)) {
+        promSection = 'Ahorro';
+        continue;
+      }
+      if (/Tarjetas\s+de\s+cr[eé]dito/i.test(l)) {
+        promSection = 'Tarjeta de Crédito';
+        continue;
+      }
+      if (/^Pr[eé]stamos\b/i.test(l)) {
+        promSection = 'Préstamo';
+        continue;
+      }
+      if (/^(?:No\.\s*(?:cuenta|Tarjeta|pr[eé]stamo)|Descripci[oó]n|RESUMEN\s+DE\s+PRODUCTOS)/i.test(l)) {
+        continue;
+      }
+
+      if (promSection === 'Tarjeta de Crédito' && /(?:Visa|Mastercard|AMEX)[^\r\n]*(\d{4})/i.test(l)) {
+        const cardNumMatch = l.match(/(?:Visa|Mastercard|AMEX)\s*[*X•-]*(\d{4})/i);
+        const nums = [...l.matchAll(/(-?\d{1,3}(?:,\d{3})*\.\d{2}|-?\d+\.\d{2})/g)].map((m) =>
+          sanitizeNumericAmount(m[1])
+        );
+        const status = /\bInactiva\b/i.test(l) ? 'Inactiva' : 'Activa';
+        const descMatch = l.match(/(?:MI\s+TARJETA[^0-9|]+|TARJETA\s+[A-Z0-9\s/-]+)/i);
+        addAccountEntry({
+          bankName: 'Banco Promerica',
+          accountType: descMatch ? descMatch[0].replace(/\b(?:Inactiva|Activa)\b/i, '').trim() : 'Tarjeta Promerica',
+          productType: BANK_PRODUCT_TYPES.CREDIT_CARD,
+          accountNumber: cardNumMatch ? cardNumMatch[1] : '',
+          currency: 'HNL',
+          currentBalance: nums[0] || 0,
+          isCreditCard: true,
+          isLoan: false,
+          status,
+        });
+        continue;
+      }
+
+      const plainNums = [...l.matchAll(/(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/g)].map((m) =>
+        sanitizeNumericAmount(m[1])
+      );
+      if (plainNums.length === 0) continue;
+      const idMatch = l.match(/^(\d{4,18})\b/);
+      if (!idMatch) continue;
+      const cur = /\b(?:D[oó]lares|USD)\b/i.test(l) ? 'USD' : 'HNL';
+      const label = l
+        .replace(idMatch[0], '')
+        .replace(/(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/g, ' ')
+        .replace(/\b(?:Ahorros|Cheques|Lempiras|D[oó]lares|HNL|USD)\b/gi, ' ')
+        .replace(/[|]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const isLoanRow = promSection === 'Préstamo' || /HIPOTECARIO|PR[EÉ]STAMO|FONDOS\s+RAP/i.test(l);
+      addAccountEntry({
+        bankName: 'Banco Promerica',
+        accountType: label || (isLoanRow ? 'Préstamo Promerica' : 'Cuenta de Ahorros Promerica'),
+        productType: isLoanRow ? BANK_PRODUCT_TYPES.LOAN : BANK_PRODUCT_TYPES.SAVINGS,
+        accountNumber: idMatch[1],
+        currency: cur,
+        currentBalance: plainNums[plainNums.length - 1],
+        isCreditCard: false,
+        isLoan: isLoanRow,
+      });
+    }
+  }
+
+  // 4) Banco de Occidente App Móvil ("Cuentas Personales" + "Cuenta: 21-443-008539-0" + "L 7,100.15")
+  if (accountsList.length === 0 && /\b(\d{2}-\d{3}-\d{6}-\d)\b/.test(cleanedText)) {
+    const occNumMatch = cleanedText.match(/\b(\d{2}-\d{3}-\d{6}-\d)\b/);
+    const occAmts = extractAmountsFromStr(cleanedText);
+    if (occNumMatch && occAmts.length > 0) {
+      addAccountEntry({
+        bankName: 'Banco de Occidente',
+        accountType: /Cuenta\s+de\s+Ahorros?/i.test(cleanedText)
+          ? 'Cuenta de Ahorros'
+          : 'Cuenta Bancaria Occidente',
+        productType: BANK_PRODUCT_TYPES.SAVINGS,
+        accountNumber: occNumMatch[1],
+        currency: occAmts[0].currency,
+        currentBalance: occAmts[0].balance,
+        isCreditCard: false,
+        isLoan: false,
+      });
+    }
+  }
+
+  // 5) Banco Atlántida Móvil ("Cuentas principales" + "CTA DE AHORROS ..." + "3,973.65 LPS" + "13320161733")
+  if (
+    accountsList.length === 0 &&
+    /ATL[AÁ]NTIDA/i.test(cleanedText) &&
+    /Cuentas\s+principales/i.test(cleanedText) &&
+    /CTA\s+DE\s+AHORROS/i.test(cleanedText)
+  ) {
+    const atlNumMatch = cleanedText.match(/\b(\d{9,14})\b/);
+    const atlAmts = extractAmountsFromStr(cleanedText);
+    if (atlNumMatch && atlAmts.length > 0) {
+      const labelMatch = cleanedText.match(/(CTA\s+DE\s+AHORROS[^\r\n]*)/i);
+      const cleanLabel = labelMatch
+        ? labelMatch[1].replace(/\d{1,3}(?:,\d{3})*\.\d{2}\s*(?:LPS|HNL|USD)/i, '').trim()
+        : 'Cuenta de Ahorros Atlántida';
+      addAccountEntry({
+        bankName: 'Banco Atlántida',
+        accountType: cleanLabel,
+        productType: BANK_PRODUCT_TYPES.SAVINGS,
+        accountNumber: atlNumMatch[1],
+        currency: atlAmts[0].currency,
+        currentBalance: atlAmts[0].balance,
+        isCreditCard: false,
+        isLoan: false,
+      });
+    }
+  }
+
+  // 6) Banpaís BP Móvil ("Págamelo Easy" / "Soft Token" + "AHORRO" + "213130058771" + "L 1,795.16")
+  if (
+    accountsList.length === 0 &&
+    (/P[aá]gamelo\s+Easy/i.test(cleanedText) ||
+      /Banpa[ií]s/i.test(cleanedText) ||
+      (/Soft\s+Token/i.test(cleanedText) && /Solicitud\s+de\s+Productos/i.test(cleanedText))) &&
+    /\b\d{10,14}\b/.test(cleanedText)
+  ) {
+    const bpNumMatch = cleanedText.match(/\b(\d{10,14})\b/);
+    const bpAmts = extractAmountsFromStr(cleanedText);
+    if (bpNumMatch && bpAmts.length > 0) {
+      addAccountEntry({
+        bankName: 'Banpaís (Banco del País)',
+        accountType: /\bCHEQUES\b/i.test(cleanedText) ? 'Cuenta de Cheques' : 'Cuenta de Ahorro',
+        productType: /\bCHEQUES\b/i.test(cleanedText)
+          ? BANK_PRODUCT_TYPES.CHECKING
+          : BANK_PRODUCT_TYPES.SAVINGS,
+        accountNumber: bpNumMatch[1],
+        currency: bpAmts[0].currency,
+        currentBalance: bpAmts[0].balance,
+        isCreditCard: false,
+        isLoan: false,
+      });
+    }
+  }
+
+  const shouldRunGenericAccountLoop = accountsList.length === 0;
+  for (let i = 0; shouldRunGenericAccountLoop && i < lines.length; i += 1) {
     const rawLine = lines[i];
     // Limpiar numeración de lista inicial como "1) " o "2. " para no confundirla con número de cuenta
     const line = rawLine.replace(/^\d+\s*[).]\s*/, '').trim();

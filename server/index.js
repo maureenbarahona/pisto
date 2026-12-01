@@ -329,17 +329,18 @@ export async function handleRequest(req, res) {
     const safeRelative = path
       .normalize(pathname === '/' ? '/index.html' : pathname)
       .replace(/^(\.\.(\/|\\|$))+/, '');
+    const safePosix = safeRelative.replace(/\\/g, '/');
 
     let baseDir = PUBLIC_DIR;
     let filePath = path.join(PUBLIC_DIR, safeRelative);
 
-    if (safeRelative.startsWith('/src/') || safeRelative.startsWith('src/')) {
+    if (safePosix.startsWith('/src/') || safePosix.startsWith('src/')) {
       baseDir = ROOT_DIR;
       filePath = path.join(ROOT_DIR, safeRelative);
       if (!filePath.startsWith(SRC_DIR)) {
         return sendJson(res, 403, { error: 'Forbidden' });
       }
-    } else if (safeRelative.startsWith('/public/') || safeRelative.startsWith('public/')) {
+    } else if (safePosix.startsWith('/public/') || safePosix.startsWith('public/')) {
       baseDir = ROOT_DIR;
       filePath = path.join(ROOT_DIR, safeRelative);
       if (!filePath.startsWith(PUBLIC_DIR)) {

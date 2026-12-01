@@ -46,7 +46,7 @@ export function renderSmartScanBannerMarkup() {
       <input
         type="file"
         id="${SMART_SCAN_FILE_INPUT_ID}"
-        accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf"
+        accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
         class="sr-only"
       />
       <button
@@ -56,6 +56,16 @@ export function renderSmartScanBannerMarkup() {
         data-action="trigger-smart-scan"
       >
         ${SMART_SCAN_BUTTON_LABEL}
+      </button>
+      <button
+        type="button"
+        id="btn-train-statement-format"
+        class="btn-secondary"
+        data-action="open-format-trainer"
+        data-trainer-purpose="bank_statement"
+        aria-label="Subir y entrenar formatos de estados de cuenta"
+      >
+        🎓 Entrenar Formatos
       </button>
     </div>
   `.trim();

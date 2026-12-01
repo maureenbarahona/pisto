@@ -16,6 +16,8 @@ import {
   parseStatementHeaderAccountData,
   parseStatementTransactions,
   detectActiveStatementCurrency,
+  detectStatementAccountNature,
+  classifyMovementDebitOrCredit,
   normalizeBankStatementDate,
 } from './bankParsers.js';
 
@@ -29,6 +31,8 @@ export {
   parseStatementHeaderAccountData,
   parseStatementTransactions,
   detectActiveStatementCurrency,
+  detectStatementAccountNature,
+  classifyMovementDebitOrCredit,
   normalizeBankStatementDate,
 };
 
@@ -138,6 +142,90 @@ export function organizeTextItemsIntoLines(items = []) {
       return cleanPdfTextLine(row.tokens.map((t) => t.str).join(' '));
     })
     .filter(Boolean);
+}
+
+/**
+ * Analiza las coordenadas espaciales (`transform[4]` = X, `transform[5]` = Y) de `page.getTextContent()`
+ * para detectar encabezados de columnas `Débitos` vs `Créditos` (y opcionalmente `Saldos`) y determinar
+ * a qué columna pertenece el monto de cada fila de movimiento.
+ *
+ * @param {Array<{ str?: string, transform?: number[] }>} items
+ * @returns {Map<string, 'debit'|'credit'>}
+ */
+export function extractSpatialDebitCreditColumnHints(items = []) {
+  const hints = new Map();
+  if (!Array.isArray(items) || items.length === 0) return hints;
+
+  const hasSpatialCoords = items.some(
+    (item) => Array.isArray(item?.transform) && item.transform.length >= 6
+  );
+  if (!hasSpatialCoords) return hints;
+
+  const rows = [];
+  const Y_TOLERANCE = 3.5;
+
+  for (const item of items) {
+    const str = String(item?.str || '').trim();
+    if (!str) continue;
+    const tx = Array.isArray(item.transform) ? Number(item.transform[4]) || 0 : 0;
+    const ty = Array.isArray(item.transform) ? Number(item.transform[5]) || 0 : 0;
+    let matchingRow = rows.find((row) => Math.abs(row.y - ty) <= Y_TOLERANCE);
+    if (!matchingRow) {
+      matchingRow = { y: ty, tokens: [] };
+      rows.push(matchingRow);
+    }
+    matchingRow.tokens.push({ x: tx, str });
+  }
+
+  rows.sort((a, b) => b.y - a.y);
+
+  let debitColX = null;
+  let creditColX = null;
+  let balanceColX = null;
+
+  const amountTokenRegex = /^(?:L\.?|LPS|HNL|USD|\$)?\s*[+-]?\d{1,3}(?:,\d{3})*\.\d{2}$|^[+-]?\d+\.\d{2}$/i;
+  const dateRowStartRegex = /^(?:20\d{2}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/](?:[A-Za-z]{3,9}|\d{1,2})[-/]\d{2,4})\b/i;
+
+  for (const row of rows) {
+    row.tokens.sort((a, b) => a.x - b.x);
+    const rowText = cleanPdfTextLine(row.tokens.map((t) => t.str).join(' '));
+
+    const debitTok = row.tokens.find((t) => /^D[EÉ]BITOS?$/i.test(t.str));
+    const creditTok = row.tokens.find((t) => /^CR[EÉ]DITOS?$/i.test(t.str));
+    const isSummaryHeaderRow = /\bSALDO\s+(?:INICIAL|ACTUAL)\b/i.test(rowText);
+    const hasTableHeaderMarker = /\b(?:FECHA|DESCRIPCI[OÓ]N|CONCEPTO|SALDOS)\b/i.test(rowText);
+    if (debitTok && creditTok && !isSummaryHeaderRow && hasTableHeaderMarker) {
+      debitColX = debitTok.x;
+      creditColX = creditTok.x;
+      const balTok = row.tokens.find((t) => /^SALDOS?$/i.test(t.str));
+      balanceColX = balTok ? balTok.x : null;
+      continue;
+    }
+
+    if (debitColX === null || creditColX === null) continue;
+    if (!dateRowStartRegex.test(rowText)) continue;
+
+    const amountTokens = row.tokens.filter((t) => amountTokenRegex.test(t.str));
+    if (amountTokens.length === 0) continue;
+
+    // Si existe columna de Saldo y hay >= 2 montos, ignorar el token de Saldo (más cercano a balanceColX o último)
+    let candidateTok = amountTokens[0];
+    if (amountTokens.length >= 2 && balanceColX !== null) {
+      const nonBalanceTokens = amountTokens.filter(
+        (t) =>
+          Math.abs(t.x - balanceColX) > Math.min(Math.abs(t.x - debitColX), Math.abs(t.x - creditColX))
+      );
+      if (nonBalanceTokens.length > 0) {
+        candidateTok = nonBalanceTokens[0];
+      }
+    }
+
+    const distToDebit = Math.abs(candidateTok.x - debitColX);
+    const distToCredit = Math.abs(candidateTok.x - creditColX);
+    hints.set(rowText, distToCredit < distToDebit ? 'credit' : 'debit');
+  }
+
+  return hints;
 }
 
 /**
@@ -356,6 +444,7 @@ export async function extractNativePdfTextLayer(pdfFileOrInput, options = {}) {
 
     const pages = [];
     const allLines = [];
+    const allColumnHints = new Map();
     let thumbnailDataUrl = null;
     let renderedOnCanvas = false;
 
@@ -405,6 +494,10 @@ export async function extractNativePdfTextLayer(pdfFileOrInput, options = {}) {
       }
 
       const pageLines = organizeTextItemsIntoLines(pageItems);
+      const pageColumnHints = extractSpatialDebitCreditColumnHints(pageItems);
+      for (const [rowKey, movementType] of pageColumnHints.entries()) {
+        allColumnHints.set(rowKey, movementType);
+      }
       const pageBlocks = organizeLinesIntoHierarchicalBlocks(pageLines);
       const pageRawText = pageLines.join('\n');
 
@@ -413,6 +506,7 @@ export async function extractNativePdfTextLayer(pdfFileOrInput, options = {}) {
         rawText: pageRawText,
         lines: pageLines,
         blocks: pageBlocks,
+        columnHints: pageColumnHints,
       });
       allLines.push(...pageLines);
     }
@@ -435,6 +529,7 @@ export async function extractNativePdfTextLayer(pdfFileOrInput, options = {}) {
       lines: allLines,
       pages,
       hierarchicalBlocks,
+      columnHints: allColumnHints,
       thumbnailDataUrl,
       renderedOnCanvas,
     };
@@ -619,7 +714,10 @@ export async function extractPdfData(currentFile, options = {}) {
   }
 
   // 2. Aplicar directamente el Parser Específico de Estados de Cuenta y Tarjetas
-  const parsedStatement = parseBankStatementTextData(textToParse, options);
+  const parsedStatement = parseBankStatementTextData(textToParse, {
+    ...options,
+    columnHints: options.columnHints || pdfLayer.columnHints,
+  });
   const firstTx = parsedStatement.transactions[0] || null;
   const totalTxAmount = parsedStatement.transactions.reduce(
     (acc, tx) => acc + (Number(tx.amount) || 0),
@@ -647,12 +745,14 @@ export async function extractPdfData(currentFile, options = {}) {
     fullText: textToParse,
     lines: pdfLayer.lines || [],
     hierarchicalBlocks: pdfLayer.hierarchicalBlocks || [],
+    columnHints: pdfLayer.columnHints || new Map(),
     bankName: parsedStatement.bankName,
     detectedBank: parsedStatement.bankName,
     accountNumber: parsedStatement.accountNumber,
     cuentaIdentificada: parsedStatement.accountNumber,
     accountName: parsedStatement.accountName,
     accountType: parsedStatement.accountType,
+    accountNature: parsedStatement.accountNature,
     detectedAccountType: parsedStatement.accountType,
     detectedAccountTypeLabel: parsedStatement.accountName,
     currency: parsedStatement.currency,
@@ -660,10 +760,14 @@ export async function extractPdfData(currentFile, options = {}) {
     tipoDocumento: 'Estado de Cuenta (Múltiples Movimientos)',
     documentType: 'Estado de Cuenta (Múltiples Movimientos)',
     statementDocumentType:
-      parsedStatement.accountType === 'card'
+      parsedStatement.statementDocumentType ||
+      (parsedStatement.accountType === 'card'
         ? 'Estado de Cuenta (Tarjeta de Crédito)'
-        : 'Estado de Cuenta (Múltiples Movimientos)',
+        : 'Estado de Cuenta (Débito)'),
     accountInfo: parsedStatement.accountInfo,
+    initialBalance: parsedStatement.accountInfo.initialBalance,
+    totalCredits: parsedStatement.accountInfo.totalCredits,
+    totalDebits: parsedStatement.accountInfo.totalDebits,
     creditLimit: parsedStatement.accountInfo.creditLimit,
     minimumPayment: parsedStatement.accountInfo.minimumPayment,
     cutoffDate: parsedStatement.accountInfo.cutoffDate,
