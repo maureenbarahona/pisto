@@ -21,6 +21,7 @@ import {
   findMissingSuggestedCategories,
   matchAccountFromWorkspace,
   detectSmartScanDuplicate,
+  deduplicateStatementBatchTransactions,
   encodeSmartScanFileToBase64,
   renderPdfFirstPageThumbnail,
   extractSmartScanDocument,
@@ -912,13 +913,14 @@ export function renderStatementTransactionsRowsMarkup(rows = [], categories = []
           </td>
           <td>
             <input
-              type="number"
+              type="text"
+              inputmode="decimal"
               class="text-input"
-              step="0.01"
-              min="0.01"
               data-scan-row-field="monto"
               data-scan-row-index="${idx}"
-              value="${monto}"
+              value="${Money.formatDecimal(monto)}"
+              placeholder="0.00"
+              style="text-align: right; font-variant-numeric: tabular-nums;"
               aria-label="Monto del movimiento ${idx + 1}"
             />
           </td>
@@ -1182,13 +1184,13 @@ export function renderSmartScanModalMarkup() {
               <div class="form-group">
                 <label for="smart-scan-amount-input">Monto Total</label>
                 <input
-                  type="number"
+                  type="text"
+                  inputmode="decimal"
                   id="smart-scan-amount-input"
                   name="monto"
                   class="text-input"
-                  step="0.01"
-                  min="0.01"
                   placeholder="0.00"
+                  style="text-align: right; font-variant-numeric: tabular-nums;"
                 />
               </div>
             </div>
@@ -1434,6 +1436,19 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
   let targetAccount = state.accounts.find((a) => a.id === targetAccountId) || null;
   let createdAccount = null;
 
+  // Garantizar unicidad de cuenta: antes de crear una nueva, verificar si ya existe una cuenta con el mismo número en el espacio
+  if (!targetAccount && cuentaIdentificada) {
+    const existingMatch = await matchAccountFromWorkspace(
+      cuentaIdentificada,
+      state.accounts || [],
+      { firestoreDb, firestoreModule, workspaceId }
+    );
+    if (existingMatch?.matched && existingMatch.matchedAccount) {
+      targetAccount = existingMatch.matchedAccount;
+      targetAccountId = targetAccount.id;
+    }
+  }
+
   // Si la cuenta no existe y se solicitó creación automática (o no hay cuenta asociada en el estado)
   if ((!targetAccount && createMissingAccount) || (!targetAccount && cuentaIdentificada)) {
     const last4 = extractLast4Digits(cuentaIdentificada) || cuentaIdentificada;
@@ -1501,8 +1516,18 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
         })
       : { createdCategories: [], categoryIdMap: new Map() };
 
+  // Deduplicación estricta de transacciones (Imagen, PDF, CSV, Excel, TXT) contra el historial existente y dentro del mismo lote
+  const dedupOutcome = deduplicateStatementBatchTransactions(
+    selectedRows,
+    state.transactions || [],
+    targetAccountId
+  );
+  const rowsToPersist = dedupOutcome.uniqueRows;
+  const skippedDuplicates = dedupOutcome.duplicateRows;
+  const skippedDuplicatesCount = dedupOutcome.skippedDuplicatesCount;
+
   const savedTransactions = [];
-  for (const row of selectedRows) {
+  for (const row of rowsToPersist) {
     const rowFecha = String(
       row.fecha || row.date || extractedData.fecha || new Date().toISOString().slice(0, 10)
     ).slice(0, 10);
@@ -1546,6 +1571,7 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
       ...baseTx,
       documentType: SMART_SCAN_DOCUMENT_TYPES.BANK_STATEMENT,
       cuentaIdentificada,
+      ...(row.documentNumber ? { documentNumber: String(row.documentNumber).trim() } : {}),
     };
     state.transactions.unshift(txDoc);
     savedTransactions.push(txDoc);
@@ -1702,6 +1728,8 @@ export async function confirmAndPersistStatementBatch(paramsOrPayload = {}, seco
     createdCategories,
     accountId: targetAccountId,
     savedCount: savedTransactions.length,
+    skippedDuplicatesCount,
+    skippedDuplicates,
     savedTransactions,
     transactions: savedTransactions,
     transaction: savedTransactions[0] || null,
@@ -1826,6 +1854,19 @@ export async function confirmAndPersistSmartScanTransaction(
   let accountId = String(extractedData.accountId || '').trim();
   let updatedAccount = state.accounts.find((acc) => acc.id === accountId) || null;
   let createdAccount = null;
+
+  // Garantizar cuenta única antes de crear automáticamente una cuenta faltante
+  if (!updatedAccount && cuentaIdentificada) {
+    const existingMatch = await matchAccountFromWorkspace(
+      cuentaIdentificada,
+      state.accounts || [],
+      { firestoreDb, firestoreModule, workspaceId }
+    );
+    if (existingMatch?.matched && existingMatch.matchedAccount) {
+      updatedAccount = existingMatch.matchedAccount;
+      accountId = updatedAccount.id;
+    }
+  }
 
   if ((!updatedAccount && createMissingAccount) || (!updatedAccount && cuentaIdentificada)) {
     const metadata = detectBankAndAccountMetadata(
@@ -2547,6 +2588,9 @@ export class SmartScanModal {
         const idx = Number.parseInt(rowIdxAttr, 10);
         if (this.statementRows[idx]) {
           this.updateStatementRowCell(idx, fieldName, target.value);
+          if (fieldName === 'monto') {
+            target.value = Money.formatDecimal(this.statementRows[idx].monto);
+          }
         }
       }
     });
@@ -2575,10 +2619,19 @@ export class SmartScanModal {
       this.addStatementRow();
     });
 
-    const handleFieldChange = () => this.refreshDuplicateWarning();
+    const handleFieldChange = () => {
+      this.refreshDuplicateWarning();
+    };
+    const handleAmountCommit = () => {
+      if (amountInput && amountInput.value.trim() !== '') {
+        amountInput.value = Money.formatDecimal(amountInput.value);
+      }
+      this.refreshDuplicateWarning();
+    };
     accountSelect?.addEventListener('change', handleFieldChange);
     dateInput?.addEventListener('change', handleFieldChange);
     amountInput?.addEventListener('input', handleFieldChange);
+    amountInput?.addEventListener('change', handleAmountCommit);
     merchantInput?.addEventListener('input', handleFieldChange);
 
     formEl?.addEventListener('submit', async (event) => {
@@ -3564,7 +3617,7 @@ export class SmartScanModal {
     if (dateInput) dateInput.value = normalizedDate;
     if (merchantInput) merchantInput.value = normalizedMerchant;
     if (amountInput) {
-      amountInput.value = normalizedAmount > 0 ? String(normalizedAmount) : '';
+      amountInput.value = normalizedAmount > 0 ? Money.formatDecimal(normalizedAmount) : '';
     }
     if (currencySelect) currencySelect.value = normalizedCurrency;
     if (currencyFallbackSelect) currencyFallbackSelect.value = normalizedCurrency;
@@ -4020,8 +4073,11 @@ export class SmartScanModal {
         this.close();
       }
 
+      const skippedDupCount = Number(batchResult.skippedDuplicatesCount || 0);
       this.showToast(
-        `📄 ${batchResult.savedTransactions.length} movimiento(s) del Estado de Cuenta guardados correctamente.`
+        skippedDupCount > 0
+          ? `📄 ${batchResult.savedTransactions.length} movimiento(s) guardados (y se omitieron ${skippedDupCount} duplicado(s)).`
+          : `📄 ${batchResult.savedTransactions.length} movimiento(s) del Estado de Cuenta guardados correctamente.`
       );
 
       if (typeof this.onSaved === 'function') {

@@ -75,14 +75,14 @@ export function renderBudgetLimitCardMarkup(cat, cur = 'HNL') {
           <label for="budget-input-${cat.id}" class="sr-only">Límite mensual para ${cat.name}</label>
           <span class="currency-prefix" aria-hidden="true">${cur}</span>
           <input
-            type="number"
+            type="text"
             id="budget-input-${cat.id}"
             name="budget_${cat.id}"
             class="budget-inline-input"
             inputmode="decimal"
-            min="0"
-            step="10"
-            value="${limitValue}"
+            placeholder="0.00"
+            value="${Money.formatDecimal(limitValue)}"
+            style="text-align: right; font-variant-numeric: tabular-nums;"
             data-budget-category="${cat.id}"
           />
         </div>

@@ -7942,14 +7942,14 @@ Saldo disponible`;
       setItem: (k, v) => memStore.set(k, String(v)),
     };
 
-    assert.equal(PRETRAINED_BANK_FORMATS.length, 11);
+    assert.equal(PRETRAINED_BANK_FORMATS.length, 12);
     assert.equal(
       listAllTrainedFormats({ purpose: FORMAT_PURPOSES.ACCOUNT_CREATION, storage: mockStorage }).length,
       6
     );
     assert.equal(
       listAllTrainedFormats({ purpose: FORMAT_PURPOSES.BANK_STATEMENT, storage: mockStorage }).length,
-      5
+      6
     );
 
     // Analizar un archivo CSV simulado de BAC y verificar reconocimiento automático
@@ -8001,7 +8001,7 @@ Date, , Local, Dollars
 
     // Verificar renderizado de UI del modal y exportación JSON
     const allFormats = listAllTrainedFormats({ storage: mockStorage });
-    assert.equal(allFormats.length, 12);
+    assert.equal(allFormats.length, 13);
     const modalHtml = renderFormatTrainerModalMarkup(allFormats);
     assert.ok(modalHtml.includes('id="format-trainer-form"'));
     assert.ok(modalHtml.includes('🎓 Guardar y Entrenar Formato'));
@@ -8023,6 +8023,959 @@ Date, , Local, Dollars
     }
   });
 });
+
+// ============================================================================
+// 42. Arreglo / Listado Editable de Múltiples Cuentas con Tipos de Producto
+//     (Débito, Crédito, Préstamo, Ahorro Programado, Inversión, Cheques, Efectivo)
+// ============================================================================
+describe('42. Arreglo / Listado de Múltiples Cuentas con Tipos de Producto (Débito, Crédito, Préstamo, Ahorro Programado, Inversión)', () => {
+  it('1. clasifica automáticamente Davivienda Mis Productos (Ahorro x2, Certificado Dabuenavida x1 y Préstamo x1) y persiste cada tipo interno correctamente', async () => {
+    const {
+      BANK_PRODUCT_TYPES,
+      BANK_PRODUCT_TYPE_OPTIONS,
+      parseMultiProductBankText,
+    } = await import('../src/js/services/ocrExtractor.js');
+    const {
+      saveBatchAccountsToFirestore,
+    } = await import('../src/js/services/accountExtractor.js');
+
+    assert.equal(BANK_PRODUCT_TYPES.DEBIT, 'Débito');
+    assert.equal(BANK_PRODUCT_TYPES.SAVINGS, 'Ahorro');
+    assert.equal(BANK_PRODUCT_TYPES.CERTIFICATE, 'Certificado');
+    assert.equal(BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS, 'Ahorro Programado');
+    assert.equal(BANK_PRODUCT_TYPES.INVESTMENT, 'Inversión');
+    assert.equal(BANK_PRODUCT_TYPES.LOAN, 'Préstamo');
+    assert.equal(BANK_PRODUCT_TYPES.CREDIT_CARD, 'Tarjeta de Crédito');
+    assert.ok(BANK_PRODUCT_TYPE_OPTIONS.length >= 9);
+
+    const daviviendaText = `DAVIVIENDA Mis productos
+Cuentas de ahorro
+TIPO ALIAS FAVORITO N° CUENTA SALDO DISPONIBLE
+Cuenta de Inversion S/Libreta BARAHONA MAUREE 1012048029 LPS 2,621.61
+INVERSION TRADICIONAL BARAHONA MAUREE 1780081039 LPS 5,746.06
+Dabuenavida
+PTM DABUENAVIDA T/CAPITALIZACI BARAHONA MAUREE 14/01/2027 LPS 0.00 LPS 46,469.90
+Préstamos
+AUTO 0 PAGO HNL 2M/GRACIA BARAHONA MAUREEN 1533044617 17/12/2026 LPS 12,636.34 LPS 260,769.73`;
+
+    const extracted = parseMultiProductBankText(daviviendaText);
+    assert.equal(extracted.bankName, 'Davivienda');
+    assert.equal(extracted.accountsList.length, 4);
+    assert.equal(extracted.accountsList[0].productType, 'Ahorro');
+    assert.equal(extracted.accountsList[0].accountNumber, '1012048029');
+    assert.equal(extracted.accountsList[0].currentBalance, 2621.61);
+    assert.equal(extracted.accountsList[1].productType, 'Ahorro');
+    assert.equal(extracted.accountsList[1].accountNumber, '1780081039');
+    assert.equal(extracted.accountsList[1].currentBalance, 5746.06);
+    assert.equal(extracted.accountsList[2].productType, 'Certificado');
+    assert.equal(extracted.accountsList[2].currentBalance, 46469.9);
+    assert.equal(extracted.accountsList[3].productType, 'Préstamo');
+    assert.equal(extracted.accountsList[3].accountNumber, '1533044617');
+    assert.equal(extracted.accountsList[3].isLoan, true);
+    assert.equal(extracted.accountsList[3].currentBalance, 260769.73);
+
+    // Persistir el arreglo completo en el workspace y validar el tipo interno de cada cuenta
+    const state = { activeWorkspaceId: 'ws_dav_batch', accounts: [] };
+    const saved = await saveBatchAccountsToFirestore(
+      {
+        bankName: 'Davivienda',
+        accountsArray: [
+          ...extracted.accountsList,
+          {
+            bankName: 'Davivienda',
+            accountType: 'Tarjeta Clásica Davivienda',
+            productType: BANK_PRODUCT_TYPES.CREDIT_CARD,
+            accountNumber: '4499',
+            currency: 'HNL',
+            currentBalance: 1200,
+            selected: true,
+          },
+          {
+            bankName: 'Davivienda',
+            accountType: 'Cuenta Planilla Débito',
+            productType: BANK_PRODUCT_TYPES.DEBIT,
+            accountNumber: '1012999888',
+            currency: 'HNL',
+            currentBalance: 9500,
+            selected: true,
+          },
+        ],
+      },
+      state,
+      { workspaceId: 'ws_dav_batch' }
+    );
+
+    assert.equal(saved.createdCount, 6);
+    assert.equal(state.accounts.length, 6);
+
+    const byProdType = (pt) => state.accounts.find((a) => a.productType === pt);
+    assert.equal(byProdType('Ahorro').type, 'bank');
+    assert.equal(byProdType('Certificado').type, 'savings');
+    assert.equal(byProdType('Préstamo').type, 'debt');
+    assert.equal(byProdType('Tarjeta de Crédito').type, 'card');
+    assert.equal(byProdType('Débito').type, 'bank');
+  });
+
+  it('2. permite construir y editar un arreglo de múltiples cuentas con selector de producto en FormatTrainerModal y BatchAccountsModal', async () => {
+    const { BANK_PRODUCT_TYPES } = await import('../src/js/services/ocrExtractor.js');
+    const {
+      BatchAccountsModal,
+      renderBatchAccountsRowsMarkup,
+    } = await import('../src/js/components/BatchAccountsModal.js');
+    const {
+      FormatTrainerModal,
+      renderEditableTrainerAccountsArrayMarkup,
+    } = await import('../src/js/components/FormatTrainerModal.js');
+
+    // A) BatchAccountsModal: agregar filas y asignar Débito, Ahorro Programado y Préstamo
+    const batchModal = new BatchAccountsModal({
+      getState: () => ({ accounts: [] }),
+    });
+    batchModal.bankName = 'Davivienda';
+    batchModal.addAccountRow({
+      accountType: 'Cuenta de Inversión S/Libreta',
+      productType: BANK_PRODUCT_TYPES.DEBIT,
+      accountNumber: '1012048029',
+      currency: 'HNL',
+      currentBalance: 2621.61,
+    });
+    batchModal.addAccountRow({
+      accountType: 'PTM DABUENAVIDA T/CAPITALIZACI',
+      productType: BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS,
+      accountNumber: 'DABUENAVIDA',
+      currency: 'HNL',
+      currentBalance: 46469.9,
+    });
+    batchModal.addAccountRow({
+      accountType: 'AUTO 0 PAGO HNL 2M/GRACIA',
+      productType: BANK_PRODUCT_TYPES.LOAN,
+      accountNumber: '1533044617',
+      currency: 'HNL',
+      currentBalance: 260769.73,
+    });
+
+    assert.equal(batchModal.rows.length, 3);
+    batchModal.updateRowField(0, 'productType', BANK_PRODUCT_TYPES.INVESTMENT);
+    assert.equal(batchModal.rows[0].productType, 'Inversión');
+    assert.equal(batchModal.rows[1].productType, 'Ahorro Programado');
+    assert.equal(batchModal.rows[2].isLoan, true);
+
+    const batchHtml = renderBatchAccountsRowsMarkup(batchModal.rows);
+    assert.ok(batchHtml.includes('🎯 Ahorro Programado'));
+    assert.ok(batchHtml.includes('🏛️ Préstamo'));
+    assert.ok(batchHtml.includes('🏦 Débito'));
+    assert.ok(batchHtml.includes('💳 Tarjeta de Crédito'));
+
+    // B) FormatTrainerModal: construir arreglo editable de cuentas y crearlas en lote en el workspace
+    const wsState = { activeWorkspaceId: 'ws_trainer_batch', accounts: [] };
+    let createdCallbackCount = 0;
+    const trainerModal = new FormatTrainerModal({
+      doc: null,
+      getState: () => wsState,
+      getWorkspaceId: () => 'ws_trainer_batch',
+      onAccountsCreated: (res) => {
+        createdCallbackCount = res?.createdCount || 0;
+      },
+    });
+
+    trainerModal.addTrainedAccountRow({
+      bankName: 'Davivienda',
+      accountType: 'PTM DABUENAVIDA T/CAPITALIZACI',
+      accountNumber: 'DABUENAVIDA-01',
+      productType: BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS,
+      currency: 'HNL',
+      currentBalance: 46469.9,
+    });
+    trainerModal.addTrainedAccountRow({
+      bankName: 'Davivienda',
+      accountType: 'AUTO 0 PAGO HNL 2M/GRACIA',
+      accountNumber: '1533044617',
+      productType: BANK_PRODUCT_TYPES.LOAN,
+      currency: 'HNL',
+      currentBalance: 260769.73,
+    });
+    trainerModal.updateTrainedAccountRow(0, 'productType', BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS);
+
+    const trainerMarkup = renderEditableTrainerAccountsArrayMarkup(trainerModal.trainedAccountsArray);
+    assert.ok(trainerMarkup.includes('🎯 Ahorro Programado'));
+    assert.ok(trainerMarkup.includes('🏛️ Préstamo'));
+    assert.ok(trainerMarkup.includes('💾 Crear 2 Cuenta(s) en mi Espacio'));
+
+    const batchResult = await trainerModal.handleCreateAccountsBatch();
+    assert.equal(batchResult.createdCount, 2);
+    assert.equal(createdCallbackCount, 2);
+    assert.equal(wsState.accounts.length, 2);
+    assert.equal(wsState.accounts[0].productType, 'Ahorro Programado');
+    assert.equal(wsState.accounts[0].type, 'savings');
+    assert.equal(wsState.accounts[1].productType, 'Préstamo');
+    assert.equal(wsState.accounts[1].type, 'debt');
+  });
+
+  it('3. extrae banco Davivienda, números de cuenta exactos y arreglo de 3 tipos (Ahorro x2, Certificado x1, Préstamo x1) incluso con OCR multilínea envuelto o logo rojo omitido', async () => {
+    const { parseMultiProductBankText } = await import('../src/js/services/ocrExtractor.js');
+    const { parseBatchAccountsFromTextFallback } = await import('../src/js/services/accountExtractor.js');
+    const { analyzeSampleFileForTraining } = await import('../src/js/services/formatTrainer.js');
+    const { ImportAccountModal } = await import('../src/js/components/ImportAccountModal.js');
+    const { renderEditableTrainerAccountsArrayMarkup } = await import(
+      '../src/js/components/FormatTrainerModal.js'
+    );
+
+    // Caso A: OCR real con celdas envueltas en varias líneas y logo blanco sobre rojo omitido/garbled
+    const wrappedOcrText = [
+      'DAVIVIENOA',
+      'Mis productos',
+      'Cuentas',
+      'Cuentas de ahorro',
+      'TIPO ALIAS FAVORITO N° CUENTA SALDO DISPONIBLE',
+      'Cuenta de Inversion',
+      'S/Libreta BARAHONA MAUREE 1012048029 LPS 2,621.61',
+      'INVERSION TRADICIONAL BARAHONA MAUREE 1780081039 LPS 5,746.06',
+      'Dabuenavida',
+      'Dabuenavida',
+      'TIPO ALIAS FAVORITO VENCIMIENTO PLAZO CUOTA SALDO ACUMULADO',
+      'PTM',
+      'DABUENAVIDA BARAHONA 14/01/2027 LPS 0.00 LPS 46,469.90',
+      'T/CAPITALIZACI MAUREE',
+      'Préstamos',
+      'Préstamos',
+      'TIPO ALIAS FAVORITO N° PRÉSTAMO PRÓXIMO PAGO CUOTA SALDO',
+      'AUTO 0 PAGO',
+      'HNL BARAHONA 1533044617 17/12/2026 LPS 12,636.34 LPS 260,769.73',
+      '2M/GRACIA MAUREEN',
+    ].join('\n');
+
+    const wrappedRes = parseMultiProductBankText(wrappedOcrText);
+    assert.equal(wrappedRes.bankName, 'Davivienda');
+    assert.equal(wrappedRes.accountsList.length, 4);
+    assert.deepEqual(
+      wrappedRes.accountsList.map((a) => a.accountNumber),
+      ['1012048029', '1780081039', 'DABUENAVIDA', '1533044617']
+    );
+    assert.deepEqual(
+      wrappedRes.accountsList.map((a) => a.productType),
+      ['Ahorro', 'Ahorro', 'Certificado', 'Préstamo']
+    );
+    assert.deepEqual(
+      wrappedRes.accountsList.map((a) => a.currentBalance),
+      [2621.61, 5746.06, 46469.9, 260769.73]
+    );
+
+    // Caso B: OCR separado por columnas verticales (números y saldos en líneas separadas y sin encabezado DAVIVIENDA)
+    const columnSplitOcrText = [
+      'Mis productos',
+      'Cuentas de ahorro',
+      'Cuenta de Inversion',
+      'S/Libreta',
+      'BARAHONA MAUREE',
+      '1012048029',
+      'LPS 2,621.61',
+      'INVERSION TRADICIONAL',
+      'BARAHONA MAUREE',
+      '1780081039',
+      'Lps 5,746.06',
+      'Dabuenavida',
+      'PTM',
+      'DABUENAVIDA',
+      'T/CAPITALIZACI',
+      '14/01/2027',
+      'LPS 0.00',
+      'LPS 46,469.90',
+      'Préstamos',
+      'AUTO 0 PAGO',
+      'HNL',
+      '2M/GRACIA',
+      '1533044617',
+      '17/12/2026',
+      'LPS 12,636.34',
+      'LPS 260,769.73',
+    ].join('\n');
+
+    const splitRes = parseMultiProductBankText(columnSplitOcrText);
+    assert.equal(splitRes.bankName, 'Davivienda');
+    assert.equal(splitRes.accountsList.length, 4);
+    assert.deepEqual(
+      splitRes.accountsList.map((a) => a.accountNumber),
+      ['1012048029', '1780081039', 'DABUENAVIDA', '1533044617']
+    );
+    assert.deepEqual(
+      splitRes.accountsList.map((a) => a.productType),
+      ['Ahorro', 'Ahorro', 'Certificado', 'Préstamo']
+    );
+
+    // Verificar también en parseBatchAccountsFromTextFallback, analyzeSampleFileForTraining e ImportAccountModal.sanitizeExtractedData
+    const batchFallback = parseBatchAccountsFromTextFallback(wrappedOcrText);
+    assert.equal(batchFallback.bankName, 'Davivienda');
+    assert.equal(batchFallback.accountsList.length, 4);
+    assert.equal(batchFallback.accountsList[0].accountNumber, '1012048029');
+    assert.equal(batchFallback.accountsList[1].accountNumber, '1780081039');
+    assert.equal(batchFallback.accountsList[3].accountNumber, '1533044617');
+
+    const analysis = await analyzeSampleFileForTraining(wrappedOcrText, {
+      purpose: 'account_creation',
+    });
+    assert.equal(analysis.bankName, 'Davivienda');
+    assert.equal(analysis.previewAccounts.length, 4);
+    assert.deepEqual(analysis.accountTypeSummary, [
+      { productType: 'Ahorro', count: 2 },
+      { productType: 'Certificado', count: 1 },
+      { productType: 'Préstamo', count: 1 },
+    ]);
+
+    const markup = renderEditableTrainerAccountsArrayMarkup(
+      analysis.previewAccounts,
+      '',
+      analysis.bankName
+    );
+    assert.ok(markup.includes('🏦 Davivienda'));
+    assert.ok(markup.includes('3 tipo(s): Ahorro (2) · Certificado (1) · Préstamo (1)'));
+    assert.ok(markup.includes('1012048029'));
+    assert.ok(markup.includes('1780081039'));
+    assert.ok(markup.includes('1533044617'));
+
+    const importModal = new ImportAccountModal({});
+    const sanitized = importModal.sanitizeExtractedData(wrappedRes);
+    assert.equal(sanitized.bankName, 'Davivienda');
+    assert.equal(sanitized.accountsList.length, 4);
+    assert.deepEqual(
+      sanitized.accountsList.map((a) => a.productType),
+      ['Ahorro', 'Ahorro', 'Certificado', 'Préstamo']
+    );
+    assert.deepEqual(
+      sanitized.accountsList.map((a) => a.accountNumber),
+      ['1012048029', '1780081039', 'DABUENAVIDA', '1533044617']
+    );
+  });
+
+  it('4. identifica formatos con cuenta abajo y moneda+saldo juntos (Ficohsa Interbanca OCR real y bancos genéricos) y registra sus rasgos en FormatTrainer', async () => {
+    const { parseMultiProductBankText } = await import('../src/js/services/ocrExtractor.js');
+    const {
+      detectAccountLayoutTraits,
+      analyzeSampleFileForTraining,
+      trainAndSaveCustomFormat,
+    } = await import('../src/js/services/formatTrainer.js');
+    const { renderEditableTrainerAccountsArrayMarkup } = await import(
+      '../src/js/components/FormatTrainerModal.js'
+    );
+
+    // Caso A: OCR horizontal real de Ficohsa Interbanca (4 columnas de moneda+saldo juntos en la misma línea y número de cuenta ABAJO)
+    const ficohsaHorizontalOcr = [
+      'Ficohsa MAUREEN FLOR BARAHONA ALV...',
+      'Buscar Todos mis productos Todas las monedas',
+      'CUENTA DE AHORROS',
+      'Planilla -NO USAR Saldo total Saldo en reserva Saldo pignorado Saldo disponible',
+      'Honduras | MAUREEN FLOR BARAHONA... HNL 0.00 HNL 0.00 HNL 0.00 HNL 0.00',
+      '200011910709',
+      'CUENTA DE AHORROS',
+      'Personaliza Saldo total Saldo en reserva Saldo pignorado Saldo disponible',
+      'Honduras | MAUREEN FLOR BARAHONA... USD 44.50 USD 0.00 USD 0.00 USD 44.50',
+      '200017565574',
+      'CUENTA DE AHORROS',
+      'Personaliza Saldo total Saldo en reserva Saldo pignorado Saldo disponible',
+      'Panamá | MAUREEN FLOR BARAHONA A... USD 1,561.98 USD 0.00 USD 0.00 USD 1,561.98',
+      '00123510733',
+      'CUENTA DE AHORROS',
+      'Personaliza Saldo total Saldo en reserva Saldo pignorado Saldo disponible',
+      'Honduras | MAUREEN FLOR BARAHONA... HNL 4,207.18 HNL 0.00 HNL 0.00 HNL 4,207.18',
+      '200021559589',
+    ].join('\n');
+
+    const ficParsed = parseMultiProductBankText(ficohsaHorizontalOcr);
+    assert.equal(ficParsed.bankName, 'Banco Ficohsa');
+    assert.equal(ficParsed.accountsList.length, 4);
+    assert.deepEqual(
+      ficParsed.accountsList.map((a) => a.accountNumber),
+      ['200011910709', '200017565574', '00123510733', '200021559589']
+    );
+    assert.deepEqual(
+      ficParsed.accountsList.map((a) => a.currency),
+      ['HNL', 'USD', 'USD', 'HNL']
+    );
+    assert.deepEqual(
+      ficParsed.accountsList.map((a) => a.currentBalance),
+      [0, 44.5, 1561.98, 4207.18]
+    );
+    assert.deepEqual(
+      ficParsed.accountsList.map((a) => a.productType),
+      ['Ahorro', 'Ahorro', 'Ahorro', 'Ahorro']
+    );
+    assert.ok(ficParsed.accountsList[0].accountType.includes('Planilla -NO USAR'));
+    assert.ok(ficParsed.accountsList[2].accountType.includes('Panamá'));
+
+    // Caso B: OCR de Ficohsa cuando las etiquetas grises ("Saldo disponible", "Saldo en reserva") se omiten por OCR
+    const ficohsaNoGrayLabelsOcr = [
+      'Ficohsa',
+      'CUENTA DE AHORROS',
+      'Personaliza',
+      'Honduras | MAUREEN FLOR BARAHONA...',
+      'USD 44.50 USD 0.00 USD 0.00 USD 44.50',
+      '200017565574',
+      'CUENTA DE AHORROS',
+      'Personaliza',
+      'Honduras | MAUREEN FLOR BARAHONA...',
+      'HNL 4,207.18 HNL 0.00 HNL 0.00 HNL 4,207.18',
+      '200021559589',
+    ].join('\n');
+    const ficNoGray = parseMultiProductBankText(ficohsaNoGrayLabelsOcr);
+    assert.equal(ficNoGray.bankName, 'Banco Ficohsa');
+    assert.equal(ficNoGray.accountsList.length, 2);
+    assert.deepEqual(
+      ficNoGray.accountsList.map((a) => a.accountNumber),
+      ['200017565574', '200021559589']
+    );
+    assert.deepEqual(
+      ficNoGray.accountsList.map((a) => a.currentBalance),
+      [44.5, 4207.18]
+    );
+
+    // Caso C: Banco nuevo genérico ("Banco Lafise") usando el MISMO estilo visual (TIPO arriba, Moneda+Saldo juntos, cuenta ABAJO)
+    const genericCardBelowOcr = [
+      'Banco Lafise',
+      'CUENTA DE AHORROS',
+      'Ahorro Personal',
+      'USD 320.45 USD 0.00 USD 0.00 USD 320.45',
+      'Honduras | CLIENTE DEMO',
+      '110045678901',
+      'CUENTA DE CHEQUES',
+      'Operaciones',
+      'HNL 18,500.00 HNL 500.00 HNL 0.00 HNL 18,000.00',
+      'Honduras | CLIENTE DEMO',
+      '110098765432',
+    ].join('\n');
+
+    const genericParsed = parseMultiProductBankText(genericCardBelowOcr);
+    assert.equal(genericParsed.bankName, 'Banco Lafise');
+    assert.equal(genericParsed.accountsList.length, 2);
+    assert.deepEqual(
+      genericParsed.accountsList.map((a) => a.accountNumber),
+      ['110045678901', '110098765432']
+    );
+    assert.deepEqual(
+      genericParsed.accountsList.map((a) => a.currency),
+      ['USD', 'HNL']
+    );
+    assert.deepEqual(
+      genericParsed.accountsList.map((a) => a.currentBalance),
+      [320.45, 18000]
+    );
+    assert.deepEqual(
+      genericParsed.accountsList.map((a) => a.productType),
+      ['Ahorro', 'Cheques']
+    );
+
+    // Caso D: Aprendizaje automático de rasgos estructurales (layoutTraits) en FormatTrainer
+    const traits = detectAccountLayoutTraits(ficohsaHorizontalOcr, ficParsed.accountsList);
+    assert.equal(traits.accountNumberPosition, 'below');
+    assert.equal(traits.currencyBalanceFormat, 'prefix_together');
+    assert.equal(traits.productTypePosition, 'card_header');
+    assert.equal(traits.multiBalanceColumns, true);
+
+    const analysis = await analyzeSampleFileForTraining(ficohsaHorizontalOcr, {
+      purpose: 'account_creation',
+    });
+    assert.equal(analysis.bankName, 'Banco Ficohsa');
+    assert.equal(analysis.previewAccounts.length, 4);
+    assert.equal(analysis.layoutTraits.accountNumberPosition, 'below');
+    assert.equal(analysis.layoutTraits.currencyBalanceFormat, 'prefix_together');
+
+    const markup = renderEditableTrainerAccountsArrayMarkup(
+      analysis.previewAccounts,
+      '',
+      analysis.bankName,
+      analysis.layoutTraits
+    );
+    assert.ok(markup.includes('Cuenta abajo'));
+    assert.ok(markup.includes('Moneda + Saldo juntos'));
+
+    const memStore = new Map();
+    const mockStorage = {
+      getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+      setItem: (k, v) => memStore.set(k, String(v)),
+    };
+    const savedCustom = await trainAndSaveCustomFormat(
+      {
+        purpose: 'account_creation',
+        bankName: 'Banco Lafise',
+        rawText: genericCardBelowOcr,
+        previewAccounts: genericParsed.accountsList,
+      },
+      { storage: mockStorage }
+    );
+    assert.equal(savedCustom.trainedFormat.layoutTraits.accountNumberPosition, 'below');
+    assert.equal(savedCustom.trainedFormat.layoutTraits.currencyBalanceFormat, 'prefix_together');
+  });
+});
+
+// ============================================================================
+// 43. Estados de Cuenta en Transacciones (Relación 1 Cuenta -> 1..N Transacciones)
+//     Banco Ficensa PDF + BAC PDF/CSV/TXT + Ficohsa Débito PDF + Aprendizaje 1:N
+// ============================================================================
+describe('43. Estados de Cuenta en Transacciones (1 Cuenta -> 1..N Transacciones) y Banco Ficensa', () => {
+  it('1. parsea el Estado de Cuenta real de Banco Ficensa / Banca Web (17 transacciones con No./Hora/Referencia/Débitos/Créditos/Balance) y detecta sus rasgos 1:N', async () => {
+    const { parseBankStatementTextData } = await import('../src/js/services/bankParsers.js');
+    const {
+      classifySmartScanDocumentType,
+      extractStatementTransactionsFromText,
+      SMART_SCAN_DOCUMENT_TYPES,
+    } = await import('../src/js/services/smartScanExtractor.js');
+    const {
+      analyzeSampleFileForTraining,
+      detectStatementLayoutTraits,
+      FORMAT_PURPOSES,
+    } = await import('../src/js/services/formatTrainer.js');
+
+    const ficensaPdfOcr = [
+      'BANCO FICENSA / BANCA WEB FECHA:',
+      'PERIODO DESDE: 01/12/2025 HASTA: 04:35:38 PM',
+      '01/12/26',
+      '01/12/2026',
+      'CUENTA: 41000037641 / CTA. AHORRO SOL LPS',
+      'MONEDA: Lempiras',
+      'TIPO DE CUENTA: Ahorros',
+      'HORA:',
+      'No. Fecha Hora Referencia Descripción Débitos Créditos Balance',
+      '1 31/12/2025 16:42:04 0 INTERESES 0.00 0.54 3,111.51',
+      '2 08/01/2026 15:46:02 141084017 DEPOSITO CUENTA DE AHOR 0.00 1,500.00 4,611.51',
+      '3 31/01/2026 22:42:44 0 INTERESES 0.00 0.78 4,612.29',
+      '4 16/02/2026 10:33:34 31133040 DEPOSITO CUENTA DE AHOR 0.00 1,000.00 5,612.29',
+      '5 28/02/2026 22:49:18 0 INTERESES 0.00 0.96 5,613.25',
+      '6 31/03/2026 22:46:56 0 INTERESES 0.00 1.07 5,614.32',
+      '7 01/04/2026 07:58:14 2438 Recepción Transacción ACH: 0.00 500.00 6,114.32',
+      '8 30/04/2026 23:04:59 0 INTERESES 0.00 1.17 6,115.49',
+      '9 20/05/2026 13:03:55 21010627 DEPOSITO CUENTA DE AHOR 0.00 1,000.00 7,115.49',
+      '10 30/05/2026 22:47:29 0 INTERESES 0.00 1.25 7,116.74',
+      '11 30/06/2026 22:49:15 0 INTERESES 0.00 0.64 7,117.38',
+      '12 31/07/2026 22:57:35 0 INTERESES 0.00 0.28 7,117.66',
+      '13 31/08/2026 22:52:58 0 INTERESES 0.00 0.28 7,117.94',
+      '14 30/09/2026 23:24:48 0 INTERESES 0.00 0.28 7,118.22',
+      '15 15/10/2026 11:39:28 51126635 DEPOSITO CUENTA DE AHOR 0.00 500.00 7,618.22',
+      '16 31/10/2026 22:58:41 0 INTERESES 0.00 0.29 7,618.51',
+      '17 30/11/2026 23:02:22 0 INTERESES 0.00 0.30 7,618.81',
+      'TOTALES: 0.00 4,507.84',
+    ].join('\n');
+
+    const parsed = parseBankStatementTextData(ficensaPdfOcr);
+    assert.equal(parsed.bankName, 'Banco Ficensa');
+    assert.equal(parsed.accountNumber, '41000037641');
+    assert.equal(parsed.accountName, 'CTA. AHORRO SOL LPS');
+    assert.equal(parsed.accountNature, 'debit');
+    assert.equal(parsed.currency, 'HNL');
+    assert.equal(parsed.transactions.length, 17);
+    assert.equal(parsed.accountInfo.totalDebits, 0);
+    assert.equal(parsed.accountInfo.totalCredits, 4507.84);
+    assert.equal(parsed.accountInfo.currentBalance, 7618.81);
+    assert.equal(parsed.accountInfo.initialBalance, 3110.97);
+    assert.equal(parsed.transactions[0].date, '2025-12-31');
+    assert.equal(parsed.transactions[0].amount, 0.54);
+    assert.equal(parsed.transactions[0].type, 'income');
+    assert.equal(parsed.transactions[1].documentNumber, '141084017');
+    assert.equal(parsed.transactions[1].amount, 1500);
+    assert.equal(parsed.transactions[6].concept, 'Recepción Transacción ACH');
+    assert.equal(parsed.transactions[6].amount, 500);
+    assert.equal(parsed.transactions[16].date, '2026-11-30');
+    assert.equal(parsed.transactions[16].balance, 7618.81);
+
+    // Verificar clasificación y extracción en SmartScanExtractor
+    const smartRows = extractStatementTransactionsFromText(ficensaPdfOcr);
+    assert.equal(smartRows.length, 17);
+    assert.equal(smartRows[0].categoriaSugerida, 'Inversiones');
+    assert.equal(smartRows[6].categoriaSugerida, 'Transferencias Recibidas');
+    assert.equal(
+      classifySmartScanDocumentType(ficensaPdfOcr, smartRows),
+      SMART_SCAN_DOCUMENT_TYPES.BANK_STATEMENT
+    );
+
+    // Verificar aprendizaje automático y detección de rasgos 1:N en FormatTrainer
+    const traits = detectStatementLayoutTraits(ficensaPdfOcr, parsed.transactions, parsed.accountInfo);
+    assert.equal(traits.cardinality, '1:N');
+    assert.equal(traits.transactionCount, 17);
+    assert.equal(traits.hasRowIndexColumn, true);
+    assert.equal(traits.hasTimeColumn, true);
+    assert.equal(traits.hasReferenceColumn, true);
+    assert.equal(traits.amountLayout, 'debit_credit_balance');
+
+    const analysis = await analyzeSampleFileForTraining(ficensaPdfOcr, {
+      purpose: FORMAT_PURPOSES.BANK_STATEMENT,
+    });
+    assert.equal(analysis.alreadyTrained, true);
+    assert.equal(analysis.bankName, 'Banco Ficensa');
+    assert.equal(analysis.previewTransactions.length, 17);
+    assert.equal(analysis.statementTraits.cardinality, '1:N');
+  });
+
+  it('2. permite editar y guardar relaciones 1-a-muchos (1 Cuenta -> 1..N Transacciones) desde FormatTrainerModal para Ficensa, BAC y Ficohsa', async () => {
+    const {
+      FormatTrainerModal,
+      renderEditableTrainerTransactionsArrayMarkup,
+    } = await import('../src/js/components/FormatTrainerModal.js');
+
+    const ficensaMini = [
+      'BANCO FICENSA / BANCA WEB',
+      'CUENTA: 41000037641 / CTA. AHORRO SOL LPS',
+      'MONEDA: Lempiras',
+      'TIPO DE CUENTA: Ahorros',
+      'No. Fecha Hora Referencia Descripción Débitos Créditos Balance',
+      '1 31/12/2025 16:42:04 0 INTERESES 0.00 0.54 3,111.51',
+      '2 08/01/2026 15:46:02 141084017 DEPOSITO CUENTA DE AHOR 0.00 1,500.00 4,611.51',
+      '3 01/04/2026 07:58:14 2438 Recepción Transacción ACH: 0.00 500.00 6,114.32',
+    ].join('\n');
+
+    const wsState = {
+      activeWorkspaceId: 'ws_tx_1_to_many',
+      accounts: [],
+      transactions: [],
+      categories: [],
+    };
+    let importedCallbackCount = 0;
+    const trainer = new FormatTrainerModal({
+      doc: null,
+      getState: () => wsState,
+      getWorkspaceId: () => 'ws_tx_1_to_many',
+      onTransactionsImported: (res) => {
+        importedCallbackCount = res?.savedTransactions?.length || 0;
+      },
+    });
+
+    const analysis = await trainer.analyzeFileOrText(ficensaMini, {
+      purpose: 'bank_statement',
+    });
+    assert.equal(trainer.trainedTransactionsArray.length, 3);
+
+    // Agregar 1 fila manual (1..N) y editarla
+    trainer.addTrainedTransactionRow({
+      date: '2026-04-15',
+      concept: 'RETIRO ATM FICENSA',
+      type: 'expense',
+      currency: 'HNL',
+      amount: 200,
+    });
+    assert.equal(trainer.trainedTransactionsArray.length, 4);
+    trainer.updateTrainedTransactionRow(3, 'amount', '250.00');
+    assert.equal(trainer.trainedTransactionsArray[3].amount, 250);
+
+    const html = renderEditableTrainerTransactionsArrayMarkup(
+      trainer.trainedTransactionsArray,
+      '',
+      analysis.headerPreview,
+      analysis.statementTraits
+    );
+    assert.ok(html.includes('1 Cuenta → 4 Transacción(es)'));
+    assert.ok(html.includes('💾 Importar 4 Transacción(es) a mi Espacio'));
+    assert.ok(html.includes('41000037641'));
+
+    // Importar el lote 1-a-muchos: crea 1 cuenta y asocia las 4 transacciones a esa misma cuenta
+    const importRes = await trainer.handleImportTransactionsBatch();
+    assert.equal(importRes.saved, true);
+    assert.equal(importedCallbackCount, 4);
+    assert.equal(wsState.accounts.length, 1);
+    assert.equal(wsState.accounts[0].accountNumber, '41000037641');
+    assert.equal(wsState.transactions.length, 4);
+    assert.ok(wsState.transactions.every((tx) => tx.accountId === wsState.accounts[0].id));
+  });
+});
+
+// ============================================================================
+// 44. Validación Estricta Anti-Duplicados: Cuenta Única y Transacciones Únicas
+//     en Imagen, PDF, CSV, Excel (TSV/XLS) y TXT
+// ============================================================================
+describe('44. Anti-Duplicados Estricto: Cuenta Única y Transacciones Sin Duplicados (Imagen, PDF, CSV, Excel)', () => {
+  it('1. impide cuentas duplicadas en vista previa, importación por lote (incluso con distinto formato de número) y al reimportar estados de cuenta', async () => {
+    const {
+      isSameUniqueAccount,
+      saveBatchAccountsToFirestore,
+    } = await import('../src/js/services/accountExtractor.js');
+    const { ImportAccountModal } = await import('../src/js/components/ImportAccountModal.js');
+
+    // A) isSameUniqueAccount detecta equivalencia exacta, con guiones/espacios, prefijos y tarjetas enmascaradas
+    assert.equal(
+      isSameUniqueAccount(
+        { bankName: 'Banco Ficohsa', accountNumber: '001- 235 - 000000010733' },
+        { bankName: 'Banco Ficohsa', accountNumber: '00123510733' }
+      ),
+      true
+    );
+    assert.equal(
+      isSameUniqueAccount(
+        { bankName: 'BAC Credomatic', accountNumber: '3777-43**-****-3244' },
+        { bankName: 'BAC Credomatic', accountNumber: '3244' }
+      ),
+      true
+    );
+
+    // B) sanitizeExtractedData elimina duplicados dentro del mismo arreglo extraído
+    const modal = new ImportAccountModal({
+      getState: () => ({
+        accounts: [
+          {
+            id: 'acc_existing_1',
+            name: 'BAC Credomatic - Cuenta',
+            accountNumber: '726935871',
+            currency: 'HNL',
+          },
+        ],
+        transactions: [],
+      }),
+    });
+    const sanitized = modal.sanitizeExtractedData({
+      bankName: 'BAC Credomatic',
+      accountsList: [
+        { bankName: 'BAC Credomatic', accountType: 'HN - CUENTA BANCARIA', accountNumber: '726935871', currency: 'HNL', currentBalance: 401.28 },
+        { bankName: 'BAC Credomatic', accountType: 'HN - CUENTA BANCARIA', accountNumber: '726935871', currency: 'USD', currentBalance: 401.28 },
+        { bankName: 'BAC Credomatic', accountType: 'HN - CUENTA BANCARIA', accountNumber: '751666931', currency: 'USD', currentBalance: 3705.95 },
+      ],
+    });
+    assert.equal(sanitized.accountsList.length, 2);
+    modal.currentExtracted = sanitized;
+    modal.reconcileAccountAndTransactionDuplicates();
+    assert.equal(modal.currentExtracted.accounts[0].isDuplicateAccount, true);
+    assert.equal(modal.currentExtracted.accounts[0].selected, false);
+    assert.equal(modal.currentExtracted.accounts[1].isDuplicateAccount, false);
+    assert.equal(modal.currentExtracted.accounts[1].selected, true);
+
+    // C) saveBatchAccountsToFirestore omite duplicados contra el workspace y dentro del mismo lote
+    const wsState = {
+      activeWorkspaceId: 'ws_unique_accounts',
+      accounts: [],
+    };
+    const firstBatch = await saveBatchAccountsToFirestore(
+      {
+        bankName: 'Banco Ficohsa',
+        accountsArray: [
+          { bankName: 'Banco Ficohsa', accountType: 'Cuenta Ahorros', accountNumber: '001- 235 - 000000010733', currency: 'USD', currentBalance: 1561.98 },
+          { bankName: 'Banco Ficohsa', accountType: 'Cuenta Ahorros', accountNumber: '00123510733', currency: 'USD', currentBalance: 1561.98 },
+          { bankName: 'Banco Ficohsa', accountType: 'Cuenta Ahorros', accountNumber: '200021559589', currency: 'HNL', currentBalance: 4207.18 },
+        ],
+      },
+      wsState,
+      { workspaceId: 'ws_unique_accounts' }
+    );
+    assert.equal(firstBatch.createdCount, 2);
+    assert.equal(firstBatch.skippedCount, 1);
+    assert.equal(wsState.accounts.length, 2);
+
+    // Re-subir el mismo lote: 0 creadas, 2 omitidas
+    const secondBatch = await saveBatchAccountsToFirestore(
+      {
+        bankName: 'Banco Ficohsa',
+        accountsArray: [
+          { bankName: 'Banco Ficohsa', accountType: 'Cuenta Ahorros', accountNumber: '00123510733', currency: 'USD', currentBalance: 1561.98 },
+          { bankName: 'Banco Ficohsa', accountType: 'Cuenta Ahorros', accountNumber: '200021559589', currency: 'HNL', currentBalance: 4207.18 },
+        ],
+      },
+      wsState,
+      { workspaceId: 'ws_unique_accounts' }
+    );
+    assert.equal(secondBatch.createdCount, 0);
+    assert.equal(secondBatch.skippedCount, 2);
+    assert.equal(wsState.accounts.length, 2);
+  });
+
+  it('2. impide transacciones duplicadas al re-subir el mismo PDF/CSV/Excel o cruzar voucher de Imagen con estado de cuenta, preservando cargos legítimos dobles del mismo día', async () => {
+    const {
+      confirmAndPersistStatementBatch,
+    } = await import('../src/js/components/SmartScanModal.js');
+    const {
+      parseBankStatementTextData,
+    } = await import('../src/js/services/bankParsers.js');
+    const {
+      deduplicateStatementBatchTransactions,
+    } = await import('../src/js/services/smartScanExtractor.js');
+
+    const wsState = {
+      activeWorkspaceId: 'ws_unique_txs',
+      accounts: [],
+      transactions: [],
+      categories: [],
+    };
+
+    const excelTsvStatement = [
+      'BANCO FICENSA / BANCA WEB',
+      'CUENTA: 41000037641 / CTA. AHORRO SOL LPS',
+      'MONEDA: Lempiras',
+      'Fecha\tReferencia\tConcepto\tDébitos\tCréditos\tBalance',
+      '08/01/2026\t141084017\tDEPOSITO CUENTA DE AHOR\t0.00\t1,500.00\t4,611.51',
+      '16/02/2026\t31133040\tDEPOSITO CUENTA DE AHOR\t0.00\t1,000.00\t5,612.29',
+    ].join('\n');
+
+    const parsedExcel = parseBankStatementTextData(excelTsvStatement);
+    assert.equal(parsedExcel.transactions.length, 2);
+
+    // 1ra importación: crea 1 cuenta y guarda 2 transacciones
+    const firstImport = await confirmAndPersistStatementBatch({
+      extractedData: {
+        bankName: parsedExcel.bankName,
+        accountNumber: parsedExcel.accountNumber,
+        cuentaIdentificada: parsedExcel.accountNumber,
+        moneda: parsedExcel.currency,
+        accountInfo: parsedExcel.accountInfo,
+      },
+      statementRows: parsedExcel.transactions,
+      state: wsState,
+      createMissingAccount: true,
+      workspaceId: 'ws_unique_txs',
+    });
+    assert.equal(firstImport.savedCount, 2);
+    assert.equal(firstImport.skippedDuplicatesCount, 0);
+    assert.equal(wsState.accounts.length, 1);
+    assert.equal(wsState.transactions.length, 2);
+
+    // 2da importación del MISMO archivo (re-subido): reutiliza la cuenta única (0 cuentas nuevas) y omite las 2 transacciones duplicadas
+    const secondImport = await confirmAndPersistStatementBatch({
+      extractedData: {
+        bankName: parsedExcel.bankName,
+        accountNumber: parsedExcel.accountNumber,
+        cuentaIdentificada: parsedExcel.accountNumber,
+        moneda: parsedExcel.currency,
+        accountInfo: parsedExcel.accountInfo,
+      },
+      statementRows: parsedExcel.transactions,
+      state: wsState,
+      createMissingAccount: true,
+      workspaceId: 'ws_unique_txs',
+    });
+    assert.equal(secondImport.createdAccount, null);
+    assert.equal(secondImport.savedCount, 0);
+    assert.equal(secondImport.skippedDuplicatesCount, 2);
+    assert.equal(wsState.accounts.length, 1);
+    assert.equal(wsState.transactions.length, 2);
+
+    // 3ra importación mixta (1 duplicada desde CSV/PDF + 1 nueva): solo guarda la nueva
+    const mixedImport = await confirmAndPersistStatementBatch({
+      extractedData: {
+        bankName: 'Banco Ficensa',
+        accountNumber: '41000037641',
+        cuentaIdentificada: '41000037641',
+        moneda: 'HNL',
+      },
+      statementRows: [
+        { date: '2026-01-08', concept: 'DEPOSITO CUENTA DE AHOR', amount: 1500, type: 'income', currency: 'HNL' },
+        { date: '2026-04-01', concept: 'Recepción Transacción ACH', amount: 500, type: 'income', currency: 'HNL', documentNumber: '2438' },
+      ],
+      state: wsState,
+      createMissingAccount: true,
+      workspaceId: 'ws_unique_txs',
+    });
+    assert.equal(mixedImport.savedCount, 1);
+    assert.equal(mixedImport.skippedDuplicatesCount, 1);
+    assert.equal(wsState.transactions.length, 3);
+
+    // 4. Cargos legítimos dobles el mismo día en un estado de cuenta nuevo -> ambos pasan la 1ra vez, ambos se omiten la 2da vez
+    const doubleSameDay = [
+      { date: '2026-11-04', concept: 'PRICE SMART TEGA', amount: 100, type: 'expense', currency: 'HNL' },
+      { date: '2026-11-04', concept: 'PRICE SMART TEGA', amount: 100, type: 'expense', currency: 'HNL' },
+    ];
+    const firstDouble = deduplicateStatementBatchTransactions(doubleSameDay, [], 'acc_1');
+    assert.equal(firstDouble.uniqueRows.length, 2);
+    assert.equal(firstDouble.skippedDuplicatesCount, 0);
+
+    const existingAfterFirst = doubleSameDay.map((r) => ({ ...r, accountId: 'acc_1', note: r.concept }));
+    const secondDouble = deduplicateStatementBatchTransactions(doubleSameDay, existingAfterFirst, 'acc_1');
+    assert.equal(secondDouble.uniqueRows.length, 0);
+    assert.equal(secondDouble.skippedDuplicatesCount, 2);
+  });
+});
+
+// ============================================================================
+// Suite 45: Formato estricto de montos (2 decimales con punto '.' y '.00' para enteros)
+// ============================================================================
+describe('Suite 45: Strict 2-Decimal Dot Amount Formatting across UI Inputs', () => {
+  it('Money.formatDecimal & cleanAmount normalize integers, 1-decimal, comma-decimal, and >2 decimals to X.XX', async () => {
+    const { cleanAmount } = await import('../public/js/schemas/accountScan.js');
+
+    // Enteros -> siempre agregan .00
+    assert.equal(Money.formatDecimal(756), '756.00');
+    assert.equal(Money.formatDecimal(265), '265.00');
+    assert.equal(Money.formatDecimal(0), '0.00');
+    assert.equal(Money.formatDecimal('150'), '150.00');
+
+    // Un solo decimal o coma decimal europea/española -> exactamente 2 dígitos con punto (.)
+    assert.equal(Money.formatDecimal(1255.7), '1255.70');
+    assert.equal(Money.formatDecimal('1255,7'), '1255.70');
+    assert.equal(Money.formatDecimal('345,37'), '345.37');
+    assert.equal(Money.formatDecimal('1,255.70'), '1255.70');
+    assert.equal(Money.formatDecimal('1.255,70'), '1255.70');
+    assert.equal(Money.formatDecimal(46469.9), '46469.90');
+
+    // Más de 2 decimales -> redondeo a exactamente 2 dígitos
+    assert.equal(Money.formatDecimal(12.345), '12.35');
+    assert.equal(Money.formatDecimal(12.344), '12.34');
+
+    // cleanAmount también interpreta correctamente 1 o 2 decimales separados por coma
+    assert.equal(cleanAmount('1255,7'), 1255.7);
+    assert.equal(cleanAmount('345,37'), 345.37);
+    assert.equal(cleanAmount('756.00'), 756);
+    assert.equal(cleanAmount('1,255.70'), 1255.7);
+  });
+
+  it('SmartScanModal, FormatTrainerModal, BatchAccountsModal y BudgetsView renderizan montos con 2 decimales y punto (.) sin type="number"', async () => {
+    const { renderStatementTransactionsRowsMarkup } = await import('../src/js/components/SmartScanModal.js');
+    const {
+      renderEditableTrainerAccountsArrayMarkup,
+      renderEditableTrainerTransactionsArrayMarkup,
+    } = await import('../src/js/components/FormatTrainerModal.js');
+    const { renderBatchAccountsRowsMarkup } = await import('../src/js/components/BatchAccountsModal.js');
+    const { renderBudgetLimitCardMarkup } = await import('../src/js/components/BudgetsView.js');
+
+    // 1. SmartScanModal tabla de movimientos (valores exactos del reporte del usuario)
+    const stmtHtml = renderStatementTransactionsRowsMarkup(
+      [
+        { fecha: '2026-10-16', descripcion: 'EXTRA POS 12M MATRICULA', monto: 1255.7, tipoTransaccion: 'expense', categoriaSugerida: 'Educación', selected: true },
+        { fecha: '2026-10-20', descripcion: 'CINEPOLIS ALTARA', monto: 756, tipoTransaccion: 'expense', categoriaSugerida: 'Ocio y Streaming', selected: true },
+        { fecha: '2026-10-22', descripcion: 'POLLOLANDIA N5 TEGUCIGALPA', monto: 345.37, tipoTransaccion: 'expense', categoriaSugerida: 'Restaurantes', selected: true },
+        { fecha: '2026-10-24', descripcion: 'RESTAURANTE RINCON', monto: 265, tipoTransaccion: 'expense', categoriaSugerida: 'Restaurantes', selected: true },
+      ],
+      []
+    );
+    assert.ok(stmtHtml.includes('value="1255.70"'), '1255.7 debe mostrarse como 1255.70');
+    assert.ok(stmtHtml.includes('value="756.00"'), '756 entero debe mostrarse como 756.00');
+    assert.ok(stmtHtml.includes('value="345.37"'), '345.37 debe mostrarse con punto decimal');
+    assert.ok(stmtHtml.includes('value="265.00"'), '265 entero debe mostrarse como 265.00');
+    assert.ok(stmtHtml.includes('type="text"'), 'Debe usar type="text" para evitar formato regional con coma');
+    assert.ok(stmtHtml.includes('inputmode="decimal"'), 'Debe incluir inputmode="decimal"');
+    assert.ok(!stmtHtml.includes('type="number"'), 'No debe usar type="number"');
+    assert.ok(!stmtHtml.includes('1255,7'), 'No debe mostrar coma decimal');
+
+    // 2. FormatTrainerModal cuentas y transacciones
+    const trainerAccHtml = renderEditableTrainerAccountsArrayMarkup([
+      { bankName: 'Banco Ficohsa', accountNumber: '200011910709', productType: 'savings', currency: 'HNL', currentBalance: 756 },
+      { bankName: 'Banco Ficohsa', accountNumber: '200017565574', productType: 'savings', currency: 'USD', currentBalance: 44.5 },
+    ]);
+    assert.ok(trainerAccHtml.includes('value="756.00"'));
+    assert.ok(trainerAccHtml.includes('value="44.50"'));
+    assert.ok(!trainerAccHtml.includes('type="number"'));
+
+    const trainerTxHtml = renderEditableTrainerTransactionsArrayMarkup([
+      { date: '2026-10-20', concept: 'CINEPOLIS ALTARA', type: 'expense', currency: 'HNL', amount: 756 },
+      { date: '2026-10-16', concept: 'EXTRA POS', type: 'expense', currency: 'HNL', amount: 1255.7 },
+    ]);
+    assert.ok(trainerTxHtml.includes('value="756.00"'));
+    assert.ok(trainerTxHtml.includes('value="1255.70"'));
+    assert.ok(!trainerTxHtml.includes('type="number"'));
+
+    // 3. BatchAccountsModal
+    const batchHtml = renderBatchAccountsRowsMarkup([
+      { bankName: 'Banco Davivienda', accountType: 'Ahorro', accountNumber: '1012048029', currency: 'HNL', currentBalance: 2621.6, selected: true },
+      { bankName: 'Banco Davivienda', accountType: 'Préstamo', accountNumber: '1533044617', currency: 'HNL', currentBalance: 500, selected: true },
+    ]);
+    assert.ok(batchHtml.includes('value="2621.60"'));
+    assert.ok(batchHtml.includes('value="500.00"'));
+    assert.ok(!batchHtml.includes('type="number"'));
+
+    // 4. BudgetsView
+    const budgetHtml = renderBudgetLimitCardMarkup({
+      id: 'groceries',
+      name: 'Supermercado',
+      color: '#10b981',
+      amount: 3200,
+      budgetLimit: 5000,
+      budgetPct: 64,
+      budgetStatus: 'healthy',
+    }, 'HNL');
+    assert.ok(budgetHtml.includes('value="5000.00"'));
+    assert.ok(!budgetHtml.includes('type="number"'));
+  });
+});
+
+
 
 
 

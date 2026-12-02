@@ -36,7 +36,7 @@ export function cleanAmount(rawValue) {
     }
   } else if (/^-?\d{1,3}(?:,\d{3})+$/.test(str)) {
     str = str.replace(/,/g, '');
-  } else if (/^-?\d+,\d{2}$/.test(str)) {
+  } else if (/^-?\d+,\d{1,2}$/.test(str)) {
     str = str.replace(',', '.');
   } else {
     str = str.replace(/,/g, '');

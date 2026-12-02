@@ -65,6 +65,7 @@ import {
   GEMINI_VISION_FALLBACK_MODEL,
   DEFAULT_OCR_CONFIDENCE_THRESHOLD,
   BANK_PRODUCT_TYPES,
+  BANK_PRODUCT_TYPE_OPTIONS,
   sanitizeNumericAmount,
   sanitizeNumericAmountString,
   classifyBankProductType,
@@ -97,7 +98,7 @@ import {
   checkAccountTransactionDuplicate,
   resolveDuplicateTransactionAction,
 } from '../services/firestore.js';
-import { HONDURAS_FINANCIAL_ENTITIES } from '../../../public/js/domain/models.js';
+import { HONDURAS_FINANCIAL_ENTITIES, Money } from '../../../public/js/domain/models.js';
 
 export {
   HONDURAS_FINANCIAL_ENTITIES,
@@ -150,6 +151,7 @@ export {
   GEMINI_VISION_FALLBACK_MODEL,
   DEFAULT_OCR_CONFIDENCE_THRESHOLD,
   BANK_PRODUCT_TYPES,
+  BANK_PRODUCT_TYPE_OPTIONS,
   sanitizeNumericAmount,
   sanitizeNumericAmountString,
   classifyBankProductType,
@@ -337,7 +339,14 @@ export function cleanBankName(rawText, contextHint = '') {
   if (combined.includes('occidente')) {
     return 'Banco de Occidente';
   }
-  if (combined.includes('davivienda')) {
+  if (
+    combined.includes('davivienda') ||
+    /daviv[il1]end|oaviviend|dabuenav[il1]da|dabuenav|t\/capitalizaci/i.test(combined) ||
+    (/alias\s+favorito/i.test(combined) &&
+      /saldo\s+disponible|saldo\s+acumulado|pr[oó]ximo\s+pago|s\/libreta|n[°ºo.]?\s*pr[eé]stamo/i.test(
+        combined
+      ))
+  ) {
     return 'Davivienda';
   }
   if (combined.includes('promerica')) {
@@ -929,7 +938,19 @@ export class ImportAccountModal {
 
       if (target.hasAttribute?.('data-import-acc-balance')) {
         const idx = Number.parseInt(target.getAttribute('data-import-acc-balance') || '-1', 10);
-        this.updateAccountAtIndex(idx, 'currentBalance', target.value);
+        const updated = this.updateAccountAtIndex(idx, 'currentBalance', target.value);
+        if (event.type === 'change') {
+          target.value = Money.formatDecimal(updated ? updated.currentBalance : cleanAmount(target.value));
+        }
+        return;
+      }
+
+      if (target.hasAttribute?.('data-import-acc-product-type')) {
+        const idx = Number.parseInt(
+          target.getAttribute('data-import-acc-product-type') || '-1',
+          10
+        );
+        this.updateAccountAtIndex(idx, 'productType', target.value);
         return;
       }
 
@@ -1041,7 +1062,11 @@ export class ImportAccountModal {
       if (target.hasAttribute?.('data-import-tx-amount')) {
         const idx = Number.parseInt(target.getAttribute('data-import-tx-amount') || '-1', 10);
         if (idx >= 0 && idx < this.currentExtracted.detectedTransactions.length) {
-          this.currentExtracted.detectedTransactions[idx].amount = Math.abs(cleanAmount(target.value));
+          const parsedAmt = Math.abs(cleanAmount(target.value));
+          this.currentExtracted.detectedTransactions[idx].amount = parsedAmt;
+          if (event.type === 'change') {
+            target.value = Money.formatDecimal(parsedAmt);
+          }
           this.reconcileAccountAndTransactionDuplicates();
           this.syncSummaryBanner();
         }
@@ -1066,7 +1091,10 @@ export class ImportAccountModal {
         this.renderAccountsListTable();
         this.syncSummaryBanner();
       });
-      document.getElementById(id)?.addEventListener('change', () => {
+      document.getElementById(id)?.addEventListener('change', (ev) => {
+        if (id === 'import-acc-balance-input' && ev.target) {
+          ev.target.value = Money.formatDecimal(cleanAmount(ev.target.value));
+        }
         this.syncFirstAccountFromPrimaryInputs();
         if (id === 'import-acc-currency-select' || id === 'import-acc-number-input') {
           this.syncTransactionsFromDom();
@@ -1309,8 +1337,9 @@ export class ImportAccountModal {
                     <tr>
                       <th scope="col" style="width: 40px; text-align: center;">✓</th>
                       <th scope="col" style="min-width: 155px;">✏️ Nombre de Banco</th>
-                      <th scope="col" style="min-width: 170px;">✏️ Tipo de Cuenta</th>
-                      <th scope="col" style="min-width: 145px;">✏️ Número Completo</th>
+                      <th scope="col" style="min-width: 160px;">✏️ Tipo de Cuenta</th>
+                      <th scope="col" style="min-width: 155px;">✏️ Categoría / Producto</th>
+                      <th scope="col" style="min-width: 140px;">✏️ Número Completo</th>
                       <th scope="col" style="width: 110px;">✏️ Moneda</th>
                       <th scope="col" class="num-col" style="width: 135px;">✏️ Saldo</th>
                       <th scope="col" style="width: 90px; text-align: center;">🗑️ Quitar</th>
@@ -1386,10 +1415,12 @@ export class ImportAccountModal {
                 <div class="field">
                   <label for="import-acc-balance-input">Saldo Inicial / Disponible</label>
                   <input
-                    type="number"
+                    type="text"
+                    inputmode="decimal"
                     id="import-acc-balance-input"
                     name="currentBalance"
-                    step="0.01"
+                    placeholder="0.00"
+                    style="text-align: right; font-variant-numeric: tabular-nums;"
                     required
                   />
                 </div>
@@ -1642,10 +1673,18 @@ export class ImportAccountModal {
       item.isCreditCard = classification.isCreditCard;
       item.isLoan = classification.isLoan;
     } else if (field === 'productType') {
-      const classification = classifyBankProductType(String(value ?? ''), item.accountNumber);
-      item.productType = classification.productType;
-      item.isCreditCard = classification.isCreditCard;
-      item.isLoan = classification.isLoan;
+      const rawProduct = String(value ?? '').trim();
+      const validTypes = Object.values(BANK_PRODUCT_TYPES);
+      if (validTypes.includes(rawProduct)) {
+        item.productType = rawProduct;
+        item.isCreditCard = rawProduct === BANK_PRODUCT_TYPES.CREDIT_CARD;
+        item.isLoan = rawProduct === BANK_PRODUCT_TYPES.LOAN;
+      } else {
+        const classification = classifyBankProductType(rawProduct, item.accountNumber);
+        item.productType = classification.productType;
+        item.isCreditCard = classification.isCreditCard;
+        item.isLoan = classification.isLoan;
+      }
     } else if (field === 'accountNumber') {
       item.accountNumber = String(value ?? '').trim();
     } else if (field === 'currency') {
@@ -1810,7 +1849,7 @@ export class ImportAccountModal {
     if (typeInput) typeInput.value = first.accountType || 'Cuenta de Ahorro';
     if (numberInput) numberInput.value = first.accountNumber || '';
     if (currencySelect) currencySelect.value = first.currency === 'USD' ? 'USD' : 'HNL';
-    if (balanceInput) balanceInput.value = String(cleanAmount(first.currentBalance));
+    if (balanceInput) balanceInput.value = Money.formatDecimal(cleanAmount(first.currentBalance));
   }
 
   syncFirstAccountFromPrimaryInputs() {
@@ -1877,6 +1916,34 @@ export class ImportAccountModal {
     const currency = firstAcc?.currency || this.currentExtracted.currency || 'HNL';
 
     const duplicateMessages = [];
+    // Validar unicidad de CADA cuenta extraída frente a las cuentas existentes del espacio
+    const extractedAccountsList = Array.isArray(this.currentExtracted.accounts)
+      ? this.currentExtracted.accounts
+      : [];
+    for (const acc of extractedAccountsList) {
+      const accDigits = String(acc?.accountNumber || '').replace(/\D/g, '');
+      if (accDigits.length < 4) {
+        acc.isDuplicateAccount = false;
+        continue;
+      }
+      const existingAccMatch = accounts.find((existingAcc) => {
+        const exDigits = String(existingAcc?.accountNumber || '').replace(/\D/g, '');
+        if (exDigits.length < 4) return false;
+        if (exDigits === accDigits) return true;
+        if (exDigits.length >= 6 && accDigits.length >= 6) {
+          return exDigits.endsWith(accDigits) || accDigits.endsWith(exDigits);
+        }
+        return false;
+      });
+      acc.isDuplicateAccount = Boolean(existingAccMatch);
+      if (existingAccMatch && extractedAccountsList.length > 1) {
+        acc.selected = false;
+        duplicateMessages.push(
+          `⚠️ La cuenta N.º ${acc.accountNumber} ya existe en tu espacio ("${existingAccMatch.name}") y fue desmarcada para evitar duplicados.`
+        );
+      }
+    }
+
     for (const tx of this.currentExtracted.detectedTransactions || []) {
       const dupCheck = targetAccountId
         ? findAccountDuplicateTransactions(
@@ -1961,20 +2028,36 @@ export class ImportAccountModal {
             ? rawData.accountsArray
             : null;
 
-    const normalizedAccounts = sourceAccountsList
+    const validProductTypes = Object.values(BANK_PRODUCT_TYPES);
+    const seenSanitizedAccounts = new Set();
+    const normalizedAccountsRaw = sourceAccountsList
       ? sourceAccountsList.map((item, idx) => {
           const itemType = cleanAccountType(item?.accountType);
+          const explicitProductType =
+            item?.productType && validProductTypes.includes(item.productType)
+              ? item.productType
+              : '';
           const classification = classifyBankProductType(
-            `${itemType} ${item?.productType || ''} ${item?.isLoan ? 'Préstamo' : ''} ${item?.isCreditCard ? 'Tarjeta de Crédito' : ''}`,
+            `${itemType} ${explicitProductType} ${item?.isLoan ? 'Préstamo' : ''} ${item?.isCreditCard ? 'Tarjeta de Crédito' : ''}`,
             item?.accountNumber
           );
-          const isLoan = Boolean(item?.isLoan || classification.isLoan);
-          const isCard = !isLoan && Boolean(item?.isCreditCard || classification.isCreditCard);
+          const isLoan = Boolean(
+            item?.isLoan ||
+              explicitProductType === BANK_PRODUCT_TYPES.LOAN ||
+              (!explicitProductType && classification.isLoan)
+          );
+          const isCard =
+            !isLoan &&
+            Boolean(
+              item?.isCreditCard ||
+                explicitProductType === BANK_PRODUCT_TYPES.CREDIT_CARD ||
+                (!explicitProductType && classification.isCreditCard)
+            );
           const productType = isLoan
             ? BANK_PRODUCT_TYPES.LOAN
             : isCard
               ? BANK_PRODUCT_TYPES.CREDIT_CARD
-              : item?.productType || classification.productType;
+              : explicitProductType || classification.productType;
           return {
             id: item?.id || `imp_acc_${idx}_${Date.now().toString(36)}`,
             bankName: cleanBankName(
@@ -2019,6 +2102,19 @@ export class ImportAccountModal {
             };
           })(),
         ];
+
+    // Deduplicar cuentas extraídas dentro de la misma vista previa por número único normalizado
+    const normalizedAccounts = normalizedAccountsRaw.filter((acc) => {
+      const digits = String(acc.accountNumber || '').replace(/\D/g, '');
+      const dedupKey = digits
+        ? acc.isCreditCard
+          ? `${digits}::${acc.currency}`
+          : digits
+        : `${String(acc.bankName || '').toLowerCase()}::${String(acc.accountType || '').toLowerCase()}::${acc.currency}`;
+      if (seenSanitizedAccounts.has(dedupKey)) return false;
+      seenSanitizedAccounts.add(dedupKey);
+      return true;
+    });
 
     const primaryAcc = normalizedAccounts[0];
 
@@ -2169,6 +2265,25 @@ export class ImportAccountModal {
                     />
                   </td>
                   <td>
+                    <select
+                      class="stmt-cat-select"
+                      data-import-acc-product-type="${idx}"
+                      aria-label="Categoría de producto ${idx + 1}"
+                      style="width: 100%; padding: 0.38rem 0.55rem; font-size: 0.83rem;"
+                    >
+                      ${BANK_PRODUCT_TYPE_OPTIONS.map((opt) => {
+                        const curProdType =
+                          acc.productType ||
+                          (acc.isLoan
+                            ? BANK_PRODUCT_TYPES.LOAN
+                            : acc.isCreditCard
+                              ? BANK_PRODUCT_TYPES.CREDIT_CARD
+                              : BANK_PRODUCT_TYPES.SAVINGS);
+                        return `<option value="${escapeHtmlAttr(opt.value)}" ${curProdType === opt.value ? 'selected' : ''}>${escapeHtmlAttr(opt.label)}</option>`;
+                      }).join('')}
+                    </select>
+                  </td>
+                  <td>
                     <input
                       type="text"
                       class="smart-nlp-input"
@@ -2193,11 +2308,12 @@ export class ImportAccountModal {
                   </td>
                   <td class="num-col">
                     <input
-                      type="number"
-                      step="0.01"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="0.00"
                       class="smart-nlp-input"
                       data-import-acc-balance="${idx}"
-                      value="${numericBal}"
+                      value="${Money.formatDecimal(numericBal)}"
                       aria-label="Saldo de cuenta ${idx + 1}"
                       style="width: 100%; text-align: right; padding: 0.38rem 0.6rem; font-size: 0.85rem; font-variant-numeric: tabular-nums;"
                     />
@@ -2232,6 +2348,7 @@ export class ImportAccountModal {
         const selectEl = accountsTbody.querySelector(`[data-import-acc-select="${idx}"]`);
         const bankEl = accountsTbody.querySelector(`[data-import-acc-bank="${idx}"]`);
         const typeEl = accountsTbody.querySelector(`[data-import-acc-type="${idx}"]`);
+        const prodTypeEl = accountsTbody.querySelector(`[data-import-acc-product-type="${idx}"]`);
         const numEl = accountsTbody.querySelector(`[data-import-acc-number="${idx}"]`);
         const curEl = accountsTbody.querySelector(`[data-import-acc-currency="${idx}"]`);
         const balEl = accountsTbody.querySelector(`[data-import-acc-balance="${idx}"]`);
@@ -2244,10 +2361,17 @@ export class ImportAccountModal {
           bankEl?.value !== undefined
             ? cleanBankName(bankEl.value, nextType)
             : acc.bankName;
+        const nextProductType =
+          prodTypeEl?.value !== undefined && prodTypeEl.value.trim()
+            ? prodTypeEl.value.trim()
+            : acc.productType || BANK_PRODUCT_TYPES.SAVINGS;
 
         return {
           ...acc,
           selected: selectEl ? Boolean(selectEl.checked) : acc.selected !== false,
+          productType: nextProductType,
+          isCreditCard: nextProductType === BANK_PRODUCT_TYPES.CREDIT_CARD,
+          isLoan: nextProductType === BANK_PRODUCT_TYPES.LOAN,
           bankName: nextBank,
           accountType: nextType,
           accountNumber: numEl?.value !== undefined ? numEl.value.trim() : acc.accountNumber,
@@ -2385,12 +2509,12 @@ export class ImportAccountModal {
             </td>
             <td class="num-col" style="min-width: 135px;">
               <input
-                type="number"
-                step="0.01"
-                min="0.01"
+                type="text"
+                inputmode="decimal"
+                placeholder="0.00"
                 class="smart-nlp-input"
                 data-import-tx-amount="${idx}"
-                value="${numericAmount}"
+                value="${Money.formatDecimal(numericAmount)}"
                 aria-label="Monto del movimiento ${idx + 1}"
                 style="width: 100%; text-align: right; padding: 0.38rem 0.6rem; font-size: 0.85rem; font-variant-numeric: tabular-nums;"
               />
@@ -2472,9 +2596,17 @@ export class ImportAccountModal {
     const confirmBtn = document.getElementById('btn-confirm-import-account');
 
     if (summaryTitleEl) {
+      const typeCounts = new Map();
+      for (const acc of currentPayload.accounts || []) {
+        const key = acc.productType || (acc.isLoan ? 'Préstamo' : acc.isCreditCard ? 'Tarjeta de Crédito' : 'Ahorro');
+        typeCounts.set(key, (typeCounts.get(key) || 0) + 1);
+      }
+      const typesBreakdown = Array.from(typeCounts.entries())
+        .map(([label, qty]) => `${label} (${qty})`)
+        .join(', ');
       summaryTitleEl.textContent =
         currentPayload.accounts.length > 1
-          ? `${selectedAccounts.length} de ${currentPayload.accounts.length} cuenta(s) seleccionada(s) (${currentPayload.bankName})`
+          ? `${selectedAccounts.length} de ${currentPayload.accounts.length} cuenta(s) seleccionada(s) (${currentPayload.bankName})${typesBreakdown ? ` · ${typesBreakdown}` : ''}`
           : summary.accountSummaryTitle;
     }
     if (txCountBadgeEl) {

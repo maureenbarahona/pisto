@@ -854,6 +854,27 @@ export class FinanceAppController {
       const existingAcc = existingId
         ? this.state.accounts.find((a) => a.id === existingId)
         : null;
+      const rawAccountNumber = String(formData.get('accountNumber') || '').trim();
+      const normDigits = rawAccountNumber.replace(/\D/g, '');
+      if (normDigits.length >= 4) {
+        const duplicateAcc = (this.state.accounts || []).find((a) => {
+          if (!a || a.id === existingId) return false;
+          const otherDigits = String(a.accountNumber || '').replace(/\D/g, '');
+          return (
+            otherDigits.length >= 4 &&
+            (otherDigits === normDigits ||
+              (otherDigits.length >= 6 &&
+                normDigits.length >= 6 &&
+                (otherDigits.endsWith(normDigits) || normDigits.endsWith(otherDigits))))
+          );
+        });
+        if (duplicateAcc) {
+          this.showToast(
+            `⚠️ Ya existe una cuenta única registrada con el número ${rawAccountNumber} ("${duplicateAcc.name}"). Edita la existente para evitar duplicados.`
+          );
+          return;
+        }
+      }
       const accType = formData.get('type') || 'bank';
       const defaultIcon = this.getDefaultIconForAccountType(accType);
 
@@ -864,8 +885,8 @@ export class FinanceAppController {
         institution: formData.get('institution') || '',
         accountNumber: formData.get('accountNumber') || '',
         currency: formData.get('currency'),
-        initialBalance: Number.parseFloat(formData.get('initialBalance') || '0'),
-        targetAmount: Number.parseFloat(formData.get('targetAmount') || '0'),
+        initialBalance: sanitizeSmartScanAmount(formData.get('initialBalance') || '0'),
+        targetAmount: Math.max(0, sanitizeSmartScanAmount(formData.get('targetAmount') || '0')),
         includeInTotal: formData.get('includeInTotal') === 'on',
         color: formData.get('color') || '#10b981',
         icon: formData.get('icon') || defaultIcon,
@@ -932,8 +953,12 @@ export class FinanceAppController {
     document.getElementById('acc-type-select').value = resolvedType;
     document.getElementById('acc-currency-select').value =
       existing ? existing.currency : (this.state.settings?.baseCurrency || 'USD');
-    document.getElementById('acc-initial-balance').value = existing ? existing.initialBalance : 0;
-    document.getElementById('acc-target-amount').value = existing ? existing.targetAmount : 0;
+    document.getElementById('acc-initial-balance').value = Money.formatDecimal(
+      existing ? existing.initialBalance : 0
+    );
+    document.getElementById('acc-target-amount').value = Money.formatDecimal(
+      existing ? existing.targetAmount : 0
+    );
     const iconSelect = document.getElementById('acc-icon-select');
     if (iconSelect) {
       iconSelect.value = resolvedIcon;
@@ -1403,7 +1428,7 @@ export class FinanceAppController {
         type: formData.get('type'),
         icon: formData.get('icon') || 'cart',
         color: formData.get('color') || '#10b981',
-        defaultBudget: Number.parseFloat(formData.get('defaultBudget') || '0'),
+        defaultBudget: Math.max(0, sanitizeSmartScanAmount(formData.get('defaultBudget') || '0')),
       });
 
       if (existingId) {
@@ -1449,9 +1474,11 @@ export class FinanceAppController {
     document.getElementById('cat-type-select').value = resolvedType;
     document.getElementById('cat-icon-select').value = existing?.icon || 'cart';
     this.syncColorSwatches('cat-color-input', resolvedColor);
-    document.getElementById('cat-budget-input').value = existing
-      ? (this.state.budgets?.[existing.id] ?? existing.defaultBudget ?? 0)
-      : 150;
+    document.getElementById('cat-budget-input').value = Money.formatDecimal(
+      existing
+        ? (this.state.budgets?.[existing.id] ?? existing.defaultBudget ?? 0)
+        : 150
+    );
 
     budgetField?.classList.toggle('is-hidden', resolvedType === TRANSACTION_TYPES.INCOME);
     if (titleEl) {
@@ -1559,10 +1586,34 @@ export class FinanceAppController {
 
     this.formatTrainerModal = new FormatTrainerModal({
       doc: document,
+      getState: () => this.state,
+      getWorkspaceId: () => this.getActiveWorkspaceId(),
+      getApiKey: () => {
+        try {
+          return (
+            this.authService?.getGeminiApiKey?.() ||
+            (typeof localStorage !== 'undefined'
+              ? localStorage.getItem('pisto_gemini_api_key') || ''
+              : '')
+          );
+        } catch {
+          return '';
+        }
+      },
       storage: typeof localStorage !== 'undefined' ? localStorage : null,
       firestoreDb: this.authService?.db || null,
       firestoreModule: this.authService?.firestoreModule || null,
       showToast: (msg) => this.showToast(msg),
+      onAccountsCreated: (batchResult) => {
+        if (!batchResult?.createdCount) return;
+        this.repo.saveState(this.state);
+        this.renderAll();
+      },
+      onTransactionsImported: (importResult) => {
+        if (!importResult?.saved) return;
+        this.repo.saveState(this.state);
+        this.renderAll();
+      },
     });
     this.formatTrainerModal.ensureDialogElement();
 
@@ -2317,16 +2368,25 @@ export class FinanceAppController {
       this.renderAll();
     });
 
-    // Budget Inline Changes
+    // Budget Inline Changes & Monetary Input Formatting (2 decimals with dot)
     document.addEventListener('change', (e) => {
       const budgetInput = e.target.closest('[data-budget-category]');
       if (budgetInput) {
         const catId = budgetInput.dataset.budgetCategory;
-        const val = Math.max(0, Number.parseFloat(budgetInput.value || '0'));
+        const val = Math.max(0, sanitizeSmartScanAmount(budgetInput.value || '0'));
+        budgetInput.value = Money.formatDecimal(val);
         this.state.budgets[catId] = Number.isFinite(val) ? val : 0;
         this.repo.saveState(this.state);
         this.showToast('Presupuesto actualizado.');
         this.renderAll();
+        return;
+      }
+
+      const decimalInput = e.target.closest(
+        '#acc-initial-balance, #acc-target-amount, #cat-budget-input'
+      );
+      if (decimalInput && decimalInput.value.trim() !== '') {
+        decimalInput.value = Money.formatDecimal(decimalInput.value);
       }
     });
   }

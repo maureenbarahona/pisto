@@ -19,6 +19,18 @@ import {
   deleteCustomTrainedFormat,
   exportTrainedFormatsJson,
 } from '../services/formatTrainer.js';
+import {
+  BANK_PRODUCT_TYPES,
+  BANK_PRODUCT_TYPE_OPTIONS,
+  sanitizeNumericAmount,
+} from '../services/ocrExtractor.js';
+import {
+  saveBatchAccountsToFirestore,
+} from '../services/accountExtractor.js';
+import {
+  confirmAndPersistStatementBatch,
+} from './SmartScanModal.js';
+import { Money } from '../../../public/js/domain/models.js';
 
 export const FORMAT_TRAINER_MODAL_ID = 'format-trainer-dialog';
 
@@ -100,12 +112,377 @@ export function renderTrainedFormatsListMarkup(formats = []) {
 }
 
 /**
+ * Renderiza el arreglo/listado editable de múltiples cuentas para Crear Cuentas,
+ * permitiendo elegir para cada fila: Débito, Ahorro, Ahorro Programado, Inversión,
+ * Cheques, Tarjeta de Crédito, Préstamo o Efectivo/Billetera.
+ *
+ * @param {Array<object>} [accounts=[]]
+ * @param {string} [alreadyBadge='']
+ * @returns {string}
+ */
+export function renderEditableTrainerAccountsArrayMarkup(
+  accounts = [],
+  alreadyBadge = '',
+  detectedBankName = '',
+  layoutTraits = null
+) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const typeCountsMap = new Map();
+  for (const acc of list) {
+    const prod =
+      acc.productType ||
+      (acc.isLoan
+        ? BANK_PRODUCT_TYPES.LOAN
+        : acc.isCreditCard
+          ? BANK_PRODUCT_TYPES.CREDIT_CARD
+          : BANK_PRODUCT_TYPES.DEBIT);
+    typeCountsMap.set(prod, (typeCountsMap.get(prod) || 0) + 1);
+  }
+  const traitLabels = Array.isArray(layoutTraits?.summaryLabels) ? layoutTraits.summaryLabels : [];
+  const typeSummaryBadges =
+    typeCountsMap.size > 0 || traitLabels.length > 0
+      ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.45rem;align-items:center;">
+          ${
+            detectedBankName
+              ? `<span class="format-badge format-badge-bank">🏦 ${escapeHtml(detectedBankName)}</span>`
+              : ''
+          }
+          ${
+            typeCountsMap.size > 0
+              ? `<span class="format-badge format-badge-purpose">📊 ${typeCountsMap.size} tipo(s): ${Array.from(
+                  typeCountsMap.entries()
+                )
+                  .map(([t, c]) => `${escapeHtml(t)} (${c})`)
+                  .join(' · ')}</span>`
+              : ''
+          }
+          ${
+            traitLabels.length > 0
+              ? `<span class="format-badge format-badge-status">🧩 Patrón: ${escapeHtml(traitLabels.join(' · '))}</span>`
+              : ''
+          }
+        </div>`
+      : '';
+  const rowsHtml =
+    list.length > 0
+      ? list
+          .map((acc, idx) => {
+            const currentProdType =
+              acc.productType ||
+              (acc.isLoan
+                ? BANK_PRODUCT_TYPES.LOAN
+                : acc.isCreditCard
+                  ? BANK_PRODUCT_TYPES.CREDIT_CARD
+                  : BANK_PRODUCT_TYPES.DEBIT);
+            const typeOptionsHtml = BANK_PRODUCT_TYPE_OPTIONS.map(
+              (opt) =>
+                `<option value="${escapeHtml(opt.value)}" ${currentProdType === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+            ).join('');
+            return `
+              <tr data-trainer-acc-row="${idx}">
+                <td>
+                  <input
+                    type="text"
+                    class="text-input"
+                    data-trainer-acc-field="accountType"
+                    data-trainer-acc-index="${idx}"
+                    value="${escapeHtml(acc.accountType || '')}"
+                    placeholder="Ej: Cuenta de Inversión / Dabuenavida / Préstamo Auto"
+                    aria-label="Nombre de cuenta fila ${idx + 1}"
+                  />
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    class="text-input"
+                    data-trainer-acc-field="accountNumber"
+                    data-trainer-acc-index="${idx}"
+                    value="${escapeHtml(acc.accountNumber || '')}"
+                    placeholder="N.º cuenta o préstamo"
+                    aria-label="Número de cuenta fila ${idx + 1}"
+                  />
+                </td>
+                <td>
+                  <select
+                    class="select-input"
+                    data-trainer-acc-field="productType"
+                    data-trainer-acc-index="${idx}"
+                    aria-label="Tipo de producto fila ${idx + 1}"
+                  >
+                    ${typeOptionsHtml}
+                  </select>
+                </td>
+                <td>
+                  <select
+                    class="select-input"
+                    data-trainer-acc-field="currency"
+                    data-trainer-acc-index="${idx}"
+                    aria-label="Moneda fila ${idx + 1}"
+                  >
+                    <option value="HNL" ${acc.currency !== 'USD' ? 'selected' : ''}>HNL</option>
+                    <option value="USD" ${acc.currency === 'USD' ? 'selected' : ''}>USD</option>
+                  </select>
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="0.00"
+                    class="text-input"
+                    data-trainer-acc-field="currentBalance"
+                    data-trainer-acc-index="${idx}"
+                    value="${Money.formatDecimal(acc.currentBalance || 0)}"
+                    style="text-align: right; font-variant-numeric: tabular-nums;"
+                    aria-label="Saldo fila ${idx + 1}"
+                  />
+                </td>
+                <td style="text-align: center;">
+                  <button
+                    type="button"
+                    class="btn-secondary btn-sm"
+                    data-action="remove-trainer-account-row"
+                    data-trainer-acc-remove="${idx}"
+                    aria-label="Quitar cuenta fila ${idx + 1}"
+                  >🗑️</button>
+                </td>
+              </tr>
+            `.trim();
+          })
+          .join('\n')
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-secondary);padding:0.85rem;">Aún no hay cuentas en el listado. Sube una imagen/PDF o pulsa <strong>"+ Agregar Cuenta"</strong> para construir tu arreglo de cuentas.</td></tr>`;
+
+  return `
+    <div class="trainer-preview-header">
+      <strong>🏦 Listado / Arreglo de Cuentas (${list.length})</strong>
+      <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+        ${alreadyBadge}
+        <button
+          type="button"
+          id="btn-trainer-add-account-row"
+          class="btn-secondary btn-sm"
+          data-action="add-trainer-account-row"
+        >+ Agregar Cuenta</button>
+      </div>
+    </div>
+    ${typeSummaryBadges}
+    <div class="statement-table-wrapper" style="max-height: 240px; overflow-y: auto;">
+      <table class="statement-table" aria-label="Listado editable de múltiples cuentas">
+        <thead>
+          <tr>
+            <th>Nombre / Producto</th>
+            <th>N.º Cuenta / Préstamo</th>
+            <th>Tipo (Ahorro / Certificado / Débito / Crédito / Préstamo)</th>
+            <th>Moneda</th>
+            <th>Saldo</th>
+            <th style="text-align:center;">Quitar</th>
+          </tr>
+        </thead>
+        <tbody id="format-trainer-accounts-tbody">${rowsHtml}</tbody>
+      </table>
+    </div>
+    ${
+      list.length > 0
+        ? `<div style="display:flex;justify-content:flex-end;margin-top:0.55rem;">
+            <button
+              type="button"
+              id="btn-trainer-create-accounts-batch"
+              class="btn-primary btn-sm"
+              data-action="create-trainer-accounts-batch"
+            >💾 Crear ${list.length} Cuenta(s) en mi Espacio</button>
+          </div>`
+        : ''
+    }
+  `.trim();
+}
+
+/**
+ * Renderiza el arreglo/listado editable de transacciones (relación 1 Cuenta -> 1..N Transacciones)
+ * para Estados de Cuenta, permitiendo revisar/editar fecha, concepto, naturaleza (Débito/Crédito),
+ * moneda y monto, agregar/quitar filas e importarlas en lote al espacio financiero.
+ *
+ * @param {Array<object>} [transactions=[]]
+ * @param {string} [alreadyBadge='']
+ * @param {object|null} [headerPreview=null]
+ * @param {object|null} [statementTraits=null]
+ * @returns {string}
+ */
+export function renderEditableTrainerTransactionsArrayMarkup(
+  transactions = [],
+  alreadyBadge = '',
+  headerPreview = null,
+  statementTraits = null
+) {
+  const list = Array.isArray(transactions) ? transactions : [];
+  const debitCount = list.filter((t) => (t.type || t.tipo) !== 'income').length;
+  const creditCount = list.filter((t) => (t.type || t.tipo) === 'income').length;
+  const bankLabel = String(headerPreview?.bankName || '').trim();
+  const accNum = String(headerPreview?.accountNumber || '').trim();
+  const natureLabel =
+    headerPreview?.accountNature === 'credit' ? '💳 Crédito' : '🏦 Débito / Ahorro';
+  const traitLabels = Array.isArray(statementTraits?.summaryLabels)
+    ? statementTraits.summaryLabels
+    : [];
+
+  const headerBadgesHtml =
+    bankLabel || accNum || traitLabels.length > 0 || list.length > 0
+      ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.45rem;align-items:center;">
+          ${bankLabel ? `<span class="format-badge format-badge-bank">🏦 ${escapeHtml(bankLabel)}</span>` : ''}
+          ${accNum ? `<span class="format-badge format-badge-purpose">Cuenta: ${escapeHtml(accNum)} (${natureLabel})</span>` : ''}
+          <span class="format-badge format-badge-nature">💸 ${debitCount} Débito(s) · 💰 ${creditCount} Crédito(s)</span>
+          ${
+            traitLabels.length > 0
+              ? `<span class="format-badge format-badge-status">🧩 Patrón: ${escapeHtml(traitLabels.join(' · '))}</span>`
+              : ''
+          }
+        </div>`
+      : '';
+
+  const rowsHtml =
+    list.length > 0
+      ? list
+          .map((tx, idx) => {
+            const txDate = String(tx.date || tx.fecha || '').slice(0, 10);
+            const txConcept = String(tx.concept || tx.comercio || '').trim();
+            const txType = (tx.type || tx.tipo) === 'income' ? 'income' : 'expense';
+            const txCur = (tx.currency || tx.moneda) === 'USD' ? 'USD' : 'HNL';
+            const txAmt = Number(tx.amount ?? tx.monto ?? 0);
+            return `
+              <tr data-trainer-tx-row="${idx}">
+                <td>
+                  <input
+                    type="date"
+                    class="text-input"
+                    data-trainer-tx-field="date"
+                    data-trainer-tx-index="${idx}"
+                    value="${escapeHtml(txDate)}"
+                    aria-label="Fecha transacción ${idx + 1}"
+                  />
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    class="text-input"
+                    data-trainer-tx-field="concept"
+                    data-trainer-tx-index="${idx}"
+                    value="${escapeHtml(txConcept)}"
+                    placeholder="Comercio o concepto"
+                    aria-label="Concepto transacción ${idx + 1}"
+                  />
+                </td>
+                <td>
+                  <select
+                    class="select-input"
+                    data-trainer-tx-field="type"
+                    data-trainer-tx-index="${idx}"
+                    aria-label="Naturaleza transacción ${idx + 1}"
+                  >
+                    <option value="expense" ${txType !== 'income' ? 'selected' : ''}>💸 Débito (Gasto)</option>
+                    <option value="income" ${txType === 'income' ? 'selected' : ''}>💰 Crédito (Ingreso)</option>
+                  </select>
+                </td>
+                <td>
+                  <select
+                    class="select-input"
+                    data-trainer-tx-field="currency"
+                    data-trainer-tx-index="${idx}"
+                    aria-label="Moneda transacción ${idx + 1}"
+                  >
+                    <option value="HNL" ${txCur !== 'USD' ? 'selected' : ''}>HNL</option>
+                    <option value="USD" ${txCur === 'USD' ? 'selected' : ''}>USD</option>
+                  </select>
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="0.00"
+                    class="text-input"
+                    data-trainer-tx-field="amount"
+                    data-trainer-tx-index="${idx}"
+                    value="${Money.formatDecimal(txAmt)}"
+                    style="text-align: right; font-variant-numeric: tabular-nums;"
+                    aria-label="Monto transacción ${idx + 1}"
+                  />
+                </td>
+                <td style="text-align: center;">
+                  <button
+                    type="button"
+                    class="btn-secondary btn-sm"
+                    data-action="remove-trainer-tx-row"
+                    data-trainer-tx-remove="${idx}"
+                    aria-label="Quitar transacción ${idx + 1}"
+                  >🗑️</button>
+                </td>
+              </tr>
+            `.trim();
+          })
+          .join('\n')
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-secondary);padding:0.85rem;">No se detectaron filas de movimientos automáticamente. Sube un estado de cuenta (PDF, CSV, TXT) o pulsa <strong>"+ Agregar Transacción"</strong>.</td></tr>`;
+
+  return `
+    <div class="trainer-preview-header">
+      <strong>📄 Movimientos del Estado de Cuenta — 1 Cuenta → ${list.length} Transacción(es)</strong>
+      <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+        ${alreadyBadge}
+        <button
+          type="button"
+          id="btn-trainer-add-tx-row"
+          class="btn-secondary btn-sm"
+          data-action="add-trainer-tx-row"
+        >+ Agregar Transacción</button>
+      </div>
+    </div>
+    ${headerBadgesHtml}
+    <div class="statement-table-wrapper" style="max-height: 240px; overflow-y: auto;">
+      <table class="statement-table" aria-label="Listado editable de transacciones 1 a muchos">
+        <thead>
+          <tr>
+            <th>Fecha</th>
+            <th>Concepto / Comercio</th>
+            <th>Naturaleza</th>
+            <th>Moneda</th>
+            <th>Monto</th>
+            <th style="text-align:center;">Quitar</th>
+          </tr>
+        </thead>
+        <tbody id="format-trainer-tx-tbody">${rowsHtml}</tbody>
+      </table>
+    </div>
+    ${
+      list.length > 0
+        ? `<div style="display:flex;justify-content:flex-end;margin-top:0.55rem;">
+            <button
+              type="button"
+              id="btn-trainer-import-txs-batch"
+              class="btn-primary btn-sm"
+              data-action="import-trainer-txs-batch"
+            >💾 Importar ${list.length} Transacción(es) a mi Espacio</button>
+          </div>`
+        : ''
+    }
+  `.trim();
+}
+
+/**
  * Renderiza la vista previa de campos extraídos tras analizar una muestra.
  *
  * @param {object} analysis
+ * @param {Array<object>|null} [editableAccounts=null]
+ * @param {Array<object>|null} [editableTransactions=null]
  * @returns {string}
  */
-export function renderTrainerAnalysisPreviewMarkup(analysis = null) {
+export function renderTrainerAnalysisPreviewMarkup(
+  analysis = null,
+  editableAccounts = null,
+  editableTransactions = null
+) {
+  if (!analysis && Array.isArray(editableAccounts)) {
+    return renderEditableTrainerAccountsArrayMarkup(editableAccounts, '');
+  }
+  if (!analysis && Array.isArray(editableTransactions)) {
+    return renderEditableTrainerTransactionsArrayMarkup(editableTransactions, '');
+  }
+
   if (!analysis || !analysis.rawText) {
     return `
       <div class="format-trainer-empty">
@@ -120,83 +497,30 @@ export function renderTrainerAnalysisPreviewMarkup(analysis = null) {
     : `<span class="format-badge format-badge-nature">🆕 Formato nuevo listo para entrenar</span>`;
 
   if (isAccountMode) {
-    const accounts = Array.isArray(analysis.previewAccounts) ? analysis.previewAccounts : [];
-    const rowsHtml =
-      accounts.length > 0
-        ? accounts
-            .map(
-              (acc) => `
-                <tr>
-                  <td>${escapeHtml(acc.bankName)}</td>
-                  <td>${escapeHtml(acc.accountType)}</td>
-                  <td><code>${escapeHtml(acc.accountNumber || '—')}</code></td>
-                  <td>${escapeHtml(acc.productType)}</td>
-                  <td>${escapeHtml(acc.currency)} ${Number(acc.currentBalance || 0).toFixed(2)}</td>
-                </tr>
-              `.trim()
-            )
-            .join('')
-        : `<tr><td colspan="5" style="text-align:center;color:var(--text-secondary);">No se detectaron cuentas automáticamente. Ajusta las palabras clave y guarda el formato para entrenarlo.</td></tr>`;
-
-    return `
-      <div class="trainer-preview-header">
-        <strong>🏦 Vista previa de Cuentas Detectadas (${accounts.length})</strong>
-        ${alreadyBadge}
-      </div>
-      <div class="statement-table-wrapper" style="max-height: 200px; overflow-y: auto;">
-        <table class="statement-table">
-          <thead>
-            <tr>
-              <th>Banco</th>
-              <th>Descripción</th>
-              <th>N.º Cuenta / Tarjeta</th>
-              <th>Tipo</th>
-              <th>Saldo</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      </div>
-    `.trim();
+    const accounts = Array.isArray(editableAccounts)
+      ? editableAccounts
+      : Array.isArray(analysis.previewAccounts)
+        ? analysis.previewAccounts
+        : [];
+    return renderEditableTrainerAccountsArrayMarkup(
+      accounts,
+      alreadyBadge,
+      analysis.bankName || '',
+      analysis.layoutTraits || null
+    );
   }
 
-  const txs = Array.isArray(analysis.previewTransactions) ? analysis.previewTransactions : [];
-  const rowsHtml =
-    txs.length > 0
-      ? txs
-          .slice(0, 12)
-          .map(
-            (tx) => `
-              <tr>
-                <td>${escapeHtml(tx.date || tx.fecha)}</td>
-                <td>${escapeHtml(tx.concept || tx.comercio)}</td>
-                <td>${tx.type === 'income' ? '💰 Crédito' : '💸 Débito'}</td>
-                <td>${escapeHtml(tx.currency || tx.moneda || 'HNL')} ${Number(tx.amount || tx.monto || 0).toFixed(2)}</td>
-              </tr>
-            `.trim()
-          )
-          .join('')
-      : `<tr><td colspan="4" style="text-align:center;color:var(--text-secondary);">No se detectaron filas de movimientos automáticamente. Ajusta los campos y guarda para entrenar el formato.</td></tr>`;
-
-  return `
-    <div class="trainer-preview-header">
-      <strong>📄 Vista previa de Movimientos Detectados (${txs.length}${txs.length > 12 ? ', mostrando 12' : ''})</strong>
-      ${alreadyBadge}
-    </div>
-    <div class="statement-table-wrapper" style="max-height: 200px; overflow-y: auto;">
-      <table class="statement-table">
-        <thead>
-          <tr>
-            <th>Fecha</th>
-            <th>Concepto / Comercio</th>
-            <th>Naturaleza</th>
-            <th>Monto</th>
-          </tr>
-        </thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-    </div>
-  `.trim();
+  const txs = Array.isArray(editableTransactions)
+    ? editableTransactions
+    : Array.isArray(analysis.previewTransactions)
+      ? analysis.previewTransactions
+      : [];
+  return renderEditableTrainerTransactionsArrayMarkup(
+    txs,
+    alreadyBadge,
+    analysis.headerPreview || { bankName: analysis.bankName, accountNature: analysis.accountNature },
+    analysis.statementTraits || null
+  );
 }
 
 /**
@@ -252,7 +576,7 @@ export function renderFormatTrainerModalMarkup(initialFormats = []) {
             <input
               type="file"
               id="format-trainer-file-input"
-              accept=".pdf,.csv,.txt,.png,.jpg,.jpeg,.webp,application/pdf,text/csv,text/plain,image/*"
+              accept=".pdf,.csv,.tsv,.xls,.xlsx,.txt,.png,.jpg,.jpeg,.webp,application/pdf,text/csv,text/tab-separated-values,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain,image/*"
               class="text-input"
             />
           </div>
@@ -392,6 +716,10 @@ export function renderFormatTrainerModalMarkup(initialFormats = []) {
 export class FormatTrainerModal {
   constructor(options = {}) {
     this.doc = options.doc || (typeof document !== 'undefined' ? document : null);
+    this.getState = typeof options.getState === 'function' ? options.getState : () => ({});
+    this.getWorkspaceId =
+      typeof options.getWorkspaceId === 'function' ? options.getWorkspaceId : () => 'ws_default';
+    this.getApiKey = typeof options.getApiKey === 'function' ? options.getApiKey : () => '';
     this.storage = options.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
     this.firestoreDb = options.firestoreDb || null;
     this.firestoreModule = options.firestoreModule || null;
@@ -400,8 +728,14 @@ export class FormatTrainerModal {
     this.showToast = typeof options.showToast === 'function' ? options.showToast : () => {};
     this.onFormatTrained =
       typeof options.onFormatTrained === 'function' ? options.onFormatTrained : null;
+    this.onAccountsCreated =
+      typeof options.onAccountsCreated === 'function' ? options.onAccountsCreated : null;
+    this.onTransactionsImported =
+      typeof options.onTransactionsImported === 'function' ? options.onTransactionsImported : null;
 
     this.lastAnalysis = null;
+    this.trainedAccountsArray = [];
+    this.trainedTransactionsArray = [];
     this.activeFilter = 'all';
   }
 
@@ -467,6 +801,67 @@ export class FormatTrainerModal {
       event.preventDefault();
       await this.handleSaveTrainedFormat();
     });
+
+    const purposeSelect = dialogEl.querySelector('#format-trainer-purpose');
+    purposeSelect?.addEventListener('change', () => {
+      this.refreshPreviewBox();
+    });
+
+    const previewBox = dialogEl.querySelector('#format-trainer-preview-box');
+    previewBox?.addEventListener('click', async (event) => {
+      if (event.target?.closest?.('[data-action="add-trainer-account-row"]')) {
+        this.addTrainedAccountRow();
+        return;
+      }
+      const removeBtn = event.target?.closest?.('[data-action="remove-trainer-account-row"]');
+      if (removeBtn) {
+        const idx = Number.parseInt(removeBtn.getAttribute('data-trainer-acc-remove') || '-1', 10);
+        this.removeTrainedAccountRow(idx);
+        return;
+      }
+      if (event.target?.closest?.('[data-action="create-trainer-accounts-batch"]')) {
+        await this.handleCreateAccountsBatch();
+        return;
+      }
+      if (event.target?.closest?.('[data-action="add-trainer-tx-row"]')) {
+        this.addTrainedTransactionRow();
+        return;
+      }
+      const removeTxBtn = event.target?.closest?.('[data-action="remove-trainer-tx-row"]');
+      if (removeTxBtn) {
+        const idx = Number.parseInt(removeTxBtn.getAttribute('data-trainer-tx-remove') || '-1', 10);
+        this.removeTrainedTransactionRow(idx);
+        return;
+      }
+      if (event.target?.closest?.('[data-action="import-trainer-txs-batch"]')) {
+        await this.handleImportTransactionsBatch();
+      }
+    });
+
+    const handleArrayEdit = (event) => {
+      const target = event.target;
+      const accField = target?.getAttribute?.('data-trainer-acc-field');
+      const accIdxAttr = target?.getAttribute?.('data-trainer-acc-index');
+      if (accField && accIdxAttr !== null && accIdxAttr !== undefined) {
+        const idx = Number.parseInt(accIdxAttr, 10);
+        this.updateTrainedAccountRow(idx, accField, target.value);
+        if (event.type === 'change' && accField === 'currentBalance' && this.trainedAccountsArray[idx]) {
+          target.value = Money.formatDecimal(this.trainedAccountsArray[idx].currentBalance);
+        }
+        return;
+      }
+      const txField = target?.getAttribute?.('data-trainer-tx-field');
+      const txIdxAttr = target?.getAttribute?.('data-trainer-tx-index');
+      if (txField && txIdxAttr !== null && txIdxAttr !== undefined) {
+        const idx = Number.parseInt(txIdxAttr, 10);
+        this.updateTrainedTransactionRow(idx, txField, target.value);
+        if (event.type === 'change' && txField === 'amount' && this.trainedTransactionsArray[idx]) {
+          target.value = Money.formatDecimal(this.trainedTransactionsArray[idx].amount);
+        }
+      }
+    };
+    previewBox?.addEventListener('input', handleArrayEdit);
+    previewBox?.addEventListener('change', handleArrayEdit);
 
     dialogEl.querySelectorAll('[data-catalog-filter]').forEach((filterBtn) => {
       filterBtn.addEventListener('click', () => {
@@ -540,14 +935,44 @@ export class FormatTrainerModal {
   async analyzeFileOrText(fileOrText, extraOptions = {}) {
     const dialogEl = this.ensureDialogElement();
     const purposeSelect = dialogEl?.querySelector('#format-trainer-purpose');
+    const previewBox = dialogEl?.querySelector('#format-trainer-preview-box');
     const selectedPurpose = extraOptions.purpose || purposeSelect?.value || 'auto';
+
+    if (previewBox && fileOrText && typeof fileOrText !== 'string') {
+      previewBox.innerHTML = `<div class="format-trainer-empty">⏳ Analizando archivo y extrayendo banco, números de cuenta y secciones...</div>`;
+    }
 
     const analysis = await analyzeSampleFileForTraining(fileOrText, {
       purpose: selectedPurpose,
       storage: this.storage,
+      apiKey: extraOptions.apiKey || this.getApiKey() || '',
+      onProgress: (msg) => {
+        if (previewBox && msg) {
+          previewBox.innerHTML = `<div class="format-trainer-empty">⏳ ${escapeHtml(msg)}</div>`;
+        }
+      },
       ...extraOptions,
     });
     this.lastAnalysis = analysis;
+    this.trainedAccountsArray = Array.isArray(analysis.previewAccounts)
+      ? analysis.previewAccounts.map((acc) => ({ ...acc, selected: true }))
+      : [];
+    this.trainedTransactionsArray = Array.isArray(analysis.previewTransactions)
+      ? analysis.previewTransactions.map((tx) => ({
+          ...tx,
+          date: tx.date || tx.fecha || new Date().toISOString().slice(0, 10),
+          fecha: tx.date || tx.fecha || new Date().toISOString().slice(0, 10),
+          concept: tx.concept || tx.comercio || '',
+          comercio: tx.concept || tx.comercio || '',
+          type: (tx.type || tx.tipo) === 'income' ? 'income' : 'expense',
+          tipo: (tx.type || tx.tipo) === 'income' ? 'income' : 'expense',
+          currency: (tx.currency || tx.moneda) === 'USD' ? 'USD' : 'HNL',
+          moneda: (tx.currency || tx.moneda) === 'USD' ? 'USD' : 'HNL',
+          amount: sanitizeNumericAmount(tx.amount ?? tx.monto ?? 0),
+          monto: sanitizeNumericAmount(tx.amount ?? tx.monto ?? 0),
+          selected: true,
+        }))
+      : [];
 
     if (dialogEl) {
       const sampleTextEl = dialogEl.querySelector('#format-trainer-sample-text');
@@ -558,7 +983,6 @@ export class FormatTrainerModal {
       const keywordsInput = dialogEl.querySelector('#format-trainer-keywords');
       const fieldAccInput = dialogEl.querySelector('#format-trainer-field-account');
       const fieldCurInput = dialogEl.querySelector('#format-trainer-field-currency');
-      const previewBox = dialogEl.querySelector('#format-trainer-preview-box');
 
       if (purposeSelect && analysis.purpose) purposeSelect.value = analysis.purpose;
       if (sampleTextEl) sampleTextEl.value = analysis.rawText;
@@ -574,19 +998,271 @@ export class FormatTrainerModal {
         keywordsInput.value = (analysis.fingerprintKeywords || []).join(', ');
       }
       if (fieldAccInput) {
-        fieldAccInput.value = String(analysis.fieldMappings?.accountNumber || '');
+        const detectedNums = Array.isArray(analysis.detectedAccountNumbers)
+          ? analysis.detectedAccountNumbers
+          : [];
+        const baseRule = String(analysis.fieldMappings?.accountNumber || '');
+        fieldAccInput.value =
+          detectedNums.length > 0 && baseRule && !baseRule.includes(detectedNums[0])
+            ? `${baseRule} · Detectados: ${detectedNums.join(', ')}`
+            : baseRule || detectedNums.join(', ');
       }
       if (fieldCurInput) {
         fieldCurInput.value = String(
           analysis.fieldMappings?.currency || analysis.fieldMappings?.localAmount || ''
         );
       }
-      if (previewBox) {
-        previewBox.innerHTML = renderTrainerAnalysisPreviewMarkup(analysis);
-      }
+      this.refreshPreviewBox();
     }
 
     return analysis;
+  }
+
+  refreshPreviewBox() {
+    const dialogEl = this.doc?.getElementById(FORMAT_TRAINER_MODAL_ID);
+    const previewBox = dialogEl?.querySelector('#format-trainer-preview-box');
+    if (!previewBox) return;
+
+    const purpose =
+      dialogEl?.querySelector('#format-trainer-purpose')?.value ||
+      this.lastAnalysis?.purpose ||
+      FORMAT_PURPOSES.BANK_STATEMENT;
+
+    if (purpose === FORMAT_PURPOSES.ACCOUNT_CREATION) {
+      const analysisForAccounts = this.lastAnalysis
+        ? { ...this.lastAnalysis, purpose: FORMAT_PURPOSES.ACCOUNT_CREATION }
+        : null;
+      previewBox.innerHTML = renderTrainerAnalysisPreviewMarkup(
+        analysisForAccounts,
+        this.trainedAccountsArray
+      );
+      return;
+    }
+
+    const analysisForStatements = this.lastAnalysis
+      ? { ...this.lastAnalysis, purpose: FORMAT_PURPOSES.BANK_STATEMENT }
+      : null;
+    previewBox.innerHTML = renderTrainerAnalysisPreviewMarkup(
+      analysisForStatements,
+      null,
+      this.trainedTransactionsArray
+    );
+  }
+
+  addTrainedTransactionRow(defaults = {}) {
+    const defaultCurrency = this.lastAnalysis?.headerPreview?.currency === 'USD' ? 'USD' : 'HNL';
+    const nextTx = {
+      date: defaults.date || defaults.fecha || new Date().toISOString().slice(0, 10),
+      fecha: defaults.date || defaults.fecha || new Date().toISOString().slice(0, 10),
+      concept: defaults.concept || defaults.comercio || '',
+      comercio: defaults.concept || defaults.comercio || '',
+      type: (defaults.type || defaults.tipo) === 'income' ? 'income' : 'expense',
+      tipo: (defaults.type || defaults.tipo) === 'income' ? 'income' : 'expense',
+      currency: defaults.currency === 'USD' ? 'USD' : defaultCurrency,
+      moneda: defaults.currency === 'USD' ? 'USD' : defaultCurrency,
+      amount: sanitizeNumericAmount(defaults.amount ?? defaults.monto ?? 0),
+      monto: sanitizeNumericAmount(defaults.amount ?? defaults.monto ?? 0),
+      selected: true,
+    };
+    this.trainedTransactionsArray.push(nextTx);
+    this.refreshPreviewBox();
+    return nextTx;
+  }
+
+  updateTrainedTransactionRow(index, field, value) {
+    const row = this.trainedTransactionsArray[index];
+    if (!row) return null;
+    if (field === 'date') {
+      const cleanDate = String(value || '').slice(0, 10);
+      row.date = cleanDate;
+      row.fecha = cleanDate;
+    } else if (field === 'concept') {
+      const cleanConcept = String(value || '').trim();
+      row.concept = cleanConcept;
+      row.comercio = cleanConcept;
+    } else if (field === 'type') {
+      const cleanType = value === 'income' ? 'income' : 'expense';
+      row.type = cleanType;
+      row.tipo = cleanType;
+    } else if (field === 'currency') {
+      const cleanCur = String(value || '').toUpperCase() === 'USD' ? 'USD' : 'HNL';
+      row.currency = cleanCur;
+      row.moneda = cleanCur;
+    } else if (field === 'amount') {
+      const amt = Math.abs(sanitizeNumericAmount(value));
+      row.amount = amt;
+      row.monto = amt;
+    }
+    return row;
+  }
+
+  removeTrainedTransactionRow(index) {
+    if (index < 0 || index >= this.trainedTransactionsArray.length) return false;
+    this.trainedTransactionsArray.splice(index, 1);
+    this.refreshPreviewBox();
+    return true;
+  }
+
+  async handleImportTransactionsBatch() {
+    const validRows = (Array.isArray(this.trainedTransactionsArray) ? this.trainedTransactionsArray : []).filter(
+      (r) => r && Number(r.amount ?? r.monto ?? 0) > 0
+    );
+    if (validRows.length === 0) {
+      this.showToast('⚠️ Agrega al menos una transacción con monto mayor a 0 antes de importar.');
+      return null;
+    }
+    const dialogEl = this.doc?.getElementById(FORMAT_TRAINER_MODAL_ID);
+    const bankName =
+      (dialogEl?.querySelector('#format-trainer-bank-name')?.value || '').trim() ||
+      this.lastAnalysis?.bankName ||
+      'Banco Local';
+    const accountNature =
+      dialogEl?.querySelector('#format-trainer-nature')?.value ||
+      this.lastAnalysis?.accountNature ||
+      'debit';
+    const headerInfo = {
+      ...(this.lastAnalysis?.headerPreview || {}),
+      bankName,
+      accountNature,
+    };
+    const state = this.getState();
+
+    const result = await confirmAndPersistStatementBatch({
+      extractedData: {
+        bankName,
+        accountNature,
+        accountNumber: headerInfo.accountNumber || '',
+        cuentaIdentificada: headerInfo.accountNumber || '',
+        moneda: headerInfo.currency || validRows[0].currency || 'HNL',
+        accountInfo: headerInfo,
+        rawText: this.lastAnalysis?.rawText || '',
+      },
+      statementRows: validRows.map((r) => ({
+        ...r,
+        selected: true,
+        fecha: r.date || r.fecha,
+        date: r.date || r.fecha,
+        comercio: r.concept || r.comercio || 'Movimiento bancario',
+        concept: r.concept || r.comercio || 'Movimiento bancario',
+        monto: sanitizeNumericAmount(r.amount ?? r.monto ?? 0),
+        amount: sanitizeNumericAmount(r.amount ?? r.monto ?? 0),
+        tipo: (r.type || r.tipo) === 'income' ? 'income' : 'expense',
+        type: (r.type || r.tipo) === 'income' ? 'income' : 'expense',
+        moneda: (r.currency || r.moneda) === 'USD' ? 'USD' : 'HNL',
+        currency: (r.currency || r.moneda) === 'USD' ? 'USD' : 'HNL',
+      })),
+      state,
+      createMissingAccount: true,
+      autoCreateSuggestedCategories: true,
+      workspaceId: this.getWorkspaceId(),
+      firestoreDb: this.firestoreDb,
+      firestoreModule: this.firestoreModule,
+      storage: this.storage,
+    });
+
+    if (result?.saved) {
+      const savedCount = Array.isArray(result.savedTransactions) ? result.savedTransactions.length : 0;
+      const skippedDupCount = Number(result.skippedDuplicatesCount || 0);
+      const toastMsg =
+        skippedDupCount > 0
+          ? `🎉 Se importaron ${savedCount} transacción(es) de ${bankName} (y se omitieron ${skippedDupCount} duplicada(s)).`
+          : `🎉 Se importaron ${savedCount} transacción(es) de ${bankName} correctamente.`;
+      this.showToast(toastMsg);
+      if (typeof this.onTransactionsImported === 'function') {
+        this.onTransactionsImported(result);
+      }
+    }
+
+    return result;
+  }
+
+  addTrainedAccountRow(defaults = {}) {
+    const dialogEl = this.doc?.getElementById(FORMAT_TRAINER_MODAL_ID);
+    const bankName =
+      (dialogEl?.querySelector('#format-trainer-bank-name')?.value || '').trim() ||
+      this.lastAnalysis?.bankName ||
+      'Banco Local';
+    const nextRow = {
+      bankName: defaults.bankName || bankName,
+      accountType: defaults.accountType || '',
+      accountNumber: defaults.accountNumber || '',
+      productType: defaults.productType || BANK_PRODUCT_TYPES.DEBIT,
+      currency: defaults.currency === 'USD' ? 'USD' : 'HNL',
+      currentBalance: sanitizeNumericAmount(defaults.currentBalance ?? 0),
+      isCreditCard: defaults.productType === BANK_PRODUCT_TYPES.CREDIT_CARD,
+      isLoan: defaults.productType === BANK_PRODUCT_TYPES.LOAN,
+      selected: true,
+    };
+    this.trainedAccountsArray.push(nextRow);
+    this.refreshPreviewBox();
+    return nextRow;
+  }
+
+  updateTrainedAccountRow(index, field, value) {
+    const row = this.trainedAccountsArray[index];
+    if (!row) return null;
+    if (field === 'accountType') {
+      row.accountType = String(value || '').trim();
+    } else if (field === 'accountNumber') {
+      row.accountNumber = String(value || '').trim();
+    } else if (field === 'productType') {
+      const cleanProd = String(value || BANK_PRODUCT_TYPES.DEBIT).trim();
+      row.productType = cleanProd;
+      row.isCreditCard = cleanProd === BANK_PRODUCT_TYPES.CREDIT_CARD;
+      row.isLoan = cleanProd === BANK_PRODUCT_TYPES.LOAN;
+    } else if (field === 'currency') {
+      row.currency = String(value || '').toUpperCase() === 'USD' ? 'USD' : 'HNL';
+    } else if (field === 'currentBalance') {
+      row.currentBalance = sanitizeNumericAmount(value);
+    }
+    return row;
+  }
+
+  removeTrainedAccountRow(index) {
+    if (index < 0 || index >= this.trainedAccountsArray.length) return false;
+    this.trainedAccountsArray.splice(index, 1);
+    this.refreshPreviewBox();
+    return true;
+  }
+
+  async handleCreateAccountsBatch() {
+    if (!Array.isArray(this.trainedAccountsArray) || this.trainedAccountsArray.length === 0) {
+      this.showToast('⚠️ Agrega al menos una cuenta al listado antes de guardar.');
+      return null;
+    }
+    const dialogEl = this.doc?.getElementById(FORMAT_TRAINER_MODAL_ID);
+    const bankName =
+      (dialogEl?.querySelector('#format-trainer-bank-name')?.value || '').trim() ||
+      this.lastAnalysis?.bankName ||
+      'Banco Local';
+    const state = this.getState();
+    const preparedList = this.trainedAccountsArray.map((row) => ({
+      ...row,
+      bankName: row.bankName || bankName,
+      accountType: row.accountType || row.productType || 'Cuenta Bancaria',
+      selected: true,
+    }));
+
+    const result = await saveBatchAccountsToFirestore(
+      {
+        bankName,
+        accountsArray: preparedList,
+      },
+      state,
+      {
+        workspaceId: this.getWorkspaceId(),
+        firestoreDb: this.firestoreDb,
+        firestoreModule: this.firestoreModule,
+        storage: this.storage,
+        notifyToast: (msg) => this.showToast(msg),
+      }
+    );
+
+    if (typeof this.onAccountsCreated === 'function') {
+      this.onAccountsCreated(result);
+    }
+
+    return result;
   }
 
   async handleSaveTrainedFormat() {
@@ -630,7 +1306,17 @@ export class FormatTrainerModal {
           ...(fieldCurrency ? { currency: fieldCurrency } : {}),
         },
         rawText,
-        previewAccounts: this.lastAnalysis?.previewAccounts || [],
+        layoutTraits: this.lastAnalysis?.layoutTraits || null,
+        statementTraits: this.lastAnalysis?.statementTraits || null,
+        headerPreview: this.lastAnalysis?.headerPreview || null,
+        previewAccounts:
+          this.trainedAccountsArray.length > 0
+            ? this.trainedAccountsArray
+            : this.lastAnalysis?.previewAccounts || [],
+        previewTransactions:
+          this.trainedTransactionsArray.length > 0
+            ? this.trainedTransactionsArray
+            : this.lastAnalysis?.previewTransactions || [],
       },
       {
         firestoreDb: this.firestoreDb,
@@ -665,6 +1351,7 @@ export class FormatTrainerModal {
     }
 
     this.refreshCatalog();
+    this.refreshPreviewBox();
     this.switchTab(options.tab === 'catalog' ? 'catalog' : 'train');
 
     if (typeof dialogEl.showModal === 'function' && !dialogEl.open) {

@@ -122,8 +122,16 @@ export class KeypadModalController {
 
     const amountInput = this.dialogEl.querySelector('#tx-amount-input');
     amountInput?.addEventListener('input', () => {
-      const rawVal = String(amountInput.value || '').trim();
+      const rawVal = String(amountInput.value || '').trim().replace(',', '.');
       this.expression = rawVal;
+      this.updateDisplay({ skipAmountInput: true });
+    });
+    amountInput?.addEventListener('change', () => {
+      const rawVal = String(amountInput.value || '').trim();
+      if (!rawVal) return;
+      const formatted = Money.formatDecimal(rawVal);
+      amountInput.value = formatted;
+      this.expression = formatted;
       this.updateDisplay({ skipAmountInput: true });
     });
 
@@ -310,7 +318,7 @@ export class KeypadModalController {
       valueEl.textContent = `= ${Money.format(evaluated, currency)}`;
     }
     if (amountInput && !skipAmountInput) {
-      amountInput.value = evaluated > 0 ? String(evaluated) : '';
+      amountInput.value = evaluated > 0 ? Money.formatDecimal(evaluated) : '';
     }
     if (errorEl) {
       errorEl.classList.add('is-hidden');
@@ -320,7 +328,9 @@ export class KeypadModalController {
   submitForm() {
     const amountInput = this.dialogEl.querySelector('#tx-amount-input');
     const evaluatedFromExpr = evaluateKeypadExpression(this.expression);
-    const parsedFromInput = amountInput?.value ? Number.parseFloat(amountInput.value) : 0;
+    const parsedFromInput = amountInput?.value
+      ? Number.parseFloat(Money.formatDecimal(amountInput.value))
+      : 0;
     const amount =
       evaluatedFromExpr > 0
         ? evaluatedFromExpr
