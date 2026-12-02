@@ -18,6 +18,8 @@
 import {
   cleanAmount,
   BATCH_DEMO_PRODUCTS_SUMMARY,
+  BANK_PRODUCT_TYPES,
+  BANK_PRODUCT_TYPE_OPTIONS,
   normalizeExtractorBankName,
   normalizeExtractedAccountItem,
   validateExtractedAccount,
@@ -26,6 +28,7 @@ import {
   formatBatchAccountsToastMessage,
 } from '../services/accountExtractor.js';
 import { attachDialogLightDismissFallback } from '../../../public/js/ui/keypadModal.js';
+import { Money } from '../../../public/js/domain/models.js';
 
 export {
   BATCH_DEMO_PRODUCTS_SUMMARY,
@@ -201,15 +204,17 @@ export function renderBatchAccountsRowsMarkup(accountsArray = [], existingNumber
           </td>
           <td class="batch-col-balance" data-label="Saldo">
             <input
-              type="number"
-              step="0.01"
+              type="text"
+              inputmode="decimal"
+              placeholder="0.00"
               id="batch-acc-balance-${idx}"
               name="batch_acc_balance_${idx}"
               class="control-input batch-inline-input batch-balance-input batch-row-input"
               data-batch-acc-field="currentBalance"
               data-batch-acc-row="${idx}"
               data-batch-row-balance="${idx}"
-              value="${Number(item.currentBalance || 0).toFixed(2)}"
+              value="${Money.formatDecimal(item.currentBalance || 0)}"
+              style="text-align: right; font-variant-numeric: tabular-nums;"
               aria-label="Saldo actual fila ${idx + 1}"
               required
             />
@@ -217,15 +222,23 @@ export function renderBatchAccountsRowsMarkup(accountsArray = [], existingNumber
           <td class="batch-col-category" data-label="Categoría">
             <select
               id="batch-acc-is-card-${idx}"
-              name="batch_acc_is_card_${idx}"
+              name="batch_acc_product_type_${idx}"
               class="control-select batch-inline-select batch-row-select"
-              data-batch-acc-field="isCreditCard"
+              data-batch-acc-field="productType"
               data-batch-acc-row="${idx}"
               data-batch-row-card="${idx}"
-              aria-label="Categoría de producto fila ${idx + 1}"
+              aria-label="Tipo de producto fila ${idx + 1}"
             >
-              <option value="false" ${!item.isCreditCard ? 'selected' : ''}>🏦 Cuenta Bancaria</option>
-              <option value="true" ${item.isCreditCard ? 'selected' : ''}>💳 Tarjeta de Crédito</option>
+              ${BANK_PRODUCT_TYPE_OPTIONS.map((opt) => {
+                const resolvedType =
+                  item.productType ||
+                  (item.isLoan
+                    ? BANK_PRODUCT_TYPES.LOAN
+                    : item.isCreditCard
+                      ? BANK_PRODUCT_TYPES.CREDIT_CARD
+                      : BANK_PRODUCT_TYPES.SAVINGS);
+                return `<option value="${escapeHtml(opt.value)}" ${resolvedType === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`;
+              }).join('')}
             </select>
           </td>
           <td class="batch-col-actions" data-label="Acción" style="text-align: center;">
@@ -488,6 +501,9 @@ export class BatchAccountsModal {
             item.currency = target.value === 'USD' ? 'USD' : 'HNL';
           } else if (field === 'currentBalance') {
             item.currentBalance = cleanAmount(target.value);
+            if (event.type === 'change') {
+              target.value = Money.formatDecimal(item.currentBalance);
+            }
           } else if (field === 'isCreditCard') {
             item.isCreditCard = target.value === 'true';
           }
@@ -567,10 +583,46 @@ export class BatchAccountsModal {
       item.currentBalance = cleanAmount(value);
     } else if (field === 'isCreditCard') {
       item.isCreditCard = Boolean(value === true || value === 'true');
+      item.isLoan = false;
+      item.productType = item.isCreditCard
+        ? BANK_PRODUCT_TYPES.CREDIT_CARD
+        : BANK_PRODUCT_TYPES.SAVINGS;
+    } else if (field === 'productType') {
+      const nextProductType = String(value || BANK_PRODUCT_TYPES.SAVINGS).trim();
+      item.productType = nextProductType;
+      item.isCreditCard = nextProductType === BANK_PRODUCT_TYPES.CREDIT_CARD;
+      item.isLoan = nextProductType === BANK_PRODUCT_TYPES.LOAN;
     }
     this.updateRowSummaryPill(idx);
     this.updateSummaryBanner();
     return item;
+  }
+
+  /**
+   * Agrega una nueva fila editable al arreglo/listado de cuentas en lote.
+   * @param {object} [defaults={}]
+   * @returns {object}
+   */
+  addAccountRow(defaults = {}) {
+    const newItem = normalizeExtractedAccountItem(
+      {
+        bankName: defaults.bankName || this.bankName || 'Banco Local',
+        accountType: defaults.accountType || 'Nueva Cuenta',
+        productType: defaults.productType || BANK_PRODUCT_TYPES.DEBIT,
+        accountNumber: defaults.accountNumber || '',
+        currency: defaults.currency || 'HNL',
+        currentBalance: defaults.currentBalance ?? 0,
+        isCreditCard: defaults.productType === BANK_PRODUCT_TYPES.CREDIT_CARD,
+        isLoan: defaults.productType === BANK_PRODUCT_TYPES.LOAN,
+        selected: true,
+      },
+      this.accountsArray.length,
+      this.bankName
+    );
+    this.accountsArray.push(newItem);
+    this.renderTable();
+    this.updateSummaryBanner();
+    return newItem;
   }
 
   loadBatchPayload(payload = BATCH_DEMO_PRODUCTS_SUMMARY) {
@@ -628,14 +680,24 @@ export class BatchAccountsModal {
       const numEl = row.querySelector('[data-batch-acc-field="accountNumber"]');
       const curEl = row.querySelector('[data-batch-acc-field="currency"]');
       const balEl = row.querySelector('[data-batch-acc-field="currentBalance"]');
-      const cardEl = row.querySelector('[data-batch-acc-field="isCreditCard"]');
+      const cardEl =
+        row.querySelector('[data-batch-acc-field="productType"]') ||
+        row.querySelector('[data-batch-acc-field="isCreditCard"]');
 
       if (checkEl) item.selected = Boolean(checkEl.checked);
       if (typeEl) item.accountType = String(typeEl.value || '').trim() || 'Cuenta Bancaria';
       if (numEl) item.accountNumber = String(numEl.value || '').trim();
       if (curEl) item.currency = curEl.value === 'USD' ? 'USD' : 'HNL';
       if (balEl) item.currentBalance = cleanAmount(balEl.value);
-      if (cardEl) item.isCreditCard = cardEl.value === 'true';
+      if (cardEl) {
+        if (cardEl.getAttribute?.('data-batch-acc-field') === 'productType') {
+          item.productType = String(cardEl.value || BANK_PRODUCT_TYPES.SAVINGS).trim();
+          item.isCreditCard = item.productType === BANK_PRODUCT_TYPES.CREDIT_CARD;
+          item.isLoan = item.productType === BANK_PRODUCT_TYPES.LOAN;
+        } else {
+          item.isCreditCard = cardEl.value === 'true';
+        }
+      }
     });
 
     const bankSelect = document.getElementById('batch-accounts-bank-select');
@@ -652,14 +714,33 @@ export class BatchAccountsModal {
     if (!banner) return;
 
     const selectedItems = this.accountsArray.filter((a) => a.selected !== false);
-    const cardsCount = selectedItems.filter((a) => a.isCreditCard).length;
-    const bankAccountsCount = selectedItems.length - cardsCount;
+    const cardsCount = selectedItems.filter(
+      (a) => a.isCreditCard || a.productType === BANK_PRODUCT_TYPES.CREDIT_CARD
+    ).length;
+    const loansCount = selectedItems.filter(
+      (a) => a.isLoan || a.productType === BANK_PRODUCT_TYPES.LOAN
+    ).length;
+    const scheduledCount = selectedItems.filter(
+      (a) =>
+        a.productType === BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS ||
+        a.productType === BANK_PRODUCT_TYPES.INVESTMENT
+    ).length;
+    const debitSavingsCount = Math.max(
+      0,
+      selectedItems.length - cardsCount - loansCount - scheduledCount
+    );
+
+    const breakdownParts = [];
+    if (debitSavingsCount > 0) breakdownParts.push(`${debitSavingsCount} débito/ahorro`);
+    if (scheduledCount > 0) breakdownParts.push(`${scheduledCount} ahorro prog./inversión`);
+    if (cardsCount > 0) breakdownParts.push(`${cardsCount} crédito`);
+    if (loansCount > 0) breakdownParts.push(`${loansCount} préstamo(s)`);
 
     banner.innerHTML = `
       <span>
         🏦 <strong>${escapeHtml(this.bankName)}</strong> ·
         <strong>${selectedItems.length}</strong> de ${this.accountsArray.length} producto(s) seleccionado(s)
-        (${bankAccountsCount} cuenta(s) bancaria(s), ${cardsCount} tarjeta(s) de crédito)
+        ${breakdownParts.length > 0 ? `(${breakdownParts.join(' · ')})` : ''}
       </span>
     `;
   }

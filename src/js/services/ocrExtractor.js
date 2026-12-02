@@ -62,11 +62,52 @@ export const GEMINI_VISION_FALLBACK_MODEL = 'gemini-1.5-flash';
 export const DEFAULT_OCR_CONFIDENCE_THRESHOLD = 65;
 
 export const BANK_PRODUCT_TYPES = Object.freeze({
+  DEBIT: 'Débito',
   SAVINGS: 'Ahorro',
+  CERTIFICATE: 'Certificado',
+  SCHEDULED_SAVINGS: 'Ahorro Programado',
+  INVESTMENT: 'Inversión',
   CHECKING: 'Cheques',
   CREDIT_CARD: 'Tarjeta de Crédito',
   LOAN: 'Préstamo',
+  CASH: 'Efectivo / Billetera',
 });
+
+export const BANK_PRODUCT_TYPE_OPTIONS = Object.freeze([
+  Object.freeze({ value: BANK_PRODUCT_TYPES.DEBIT, label: '🏦 Débito', accountType: 'bank' }),
+  Object.freeze({ value: BANK_PRODUCT_TYPES.SAVINGS, label: '💰 Ahorro', accountType: 'bank' }),
+  Object.freeze({
+    value: BANK_PRODUCT_TYPES.CERTIFICATE,
+    label: '📜 Certificado / Depósito a Plazo',
+    accountType: 'savings',
+  }),
+  Object.freeze({
+    value: BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS,
+    label: '🎯 Ahorro Programado',
+    accountType: 'savings',
+  }),
+  Object.freeze({
+    value: BANK_PRODUCT_TYPES.INVESTMENT,
+    label: '📈 Inversión',
+    accountType: 'savings',
+  }),
+  Object.freeze({
+    value: BANK_PRODUCT_TYPES.CHECKING,
+    label: '🧾 Cheques / Corriente',
+    accountType: 'bank',
+  }),
+  Object.freeze({
+    value: BANK_PRODUCT_TYPES.CREDIT_CARD,
+    label: '💳 Tarjeta de Crédito',
+    accountType: 'card',
+  }),
+  Object.freeze({ value: BANK_PRODUCT_TYPES.LOAN, label: '🏛️ Préstamo', accountType: 'debt' }),
+  Object.freeze({
+    value: BANK_PRODUCT_TYPES.CASH,
+    label: '💵 Efectivo / Billetera',
+    accountType: 'cash',
+  }),
+]);
 
 /**
  * Sanitiza estrictamente un monto numérico eliminando comas de miles `,` y símbolos monetarios
@@ -121,10 +162,74 @@ export function classifyBankProductType(rawTypeOrLine = '', accountNumber = '') 
   }
 
   if (
+    /\b(?:certificado(?:\s+de\s+dep[oó]sito)?|dabuenav[il1]da|t\/capitalizaci|capitalizaci[oó]?n?|dep[oó]sito\s+a\s+plazo|plazo\s+fijo|cdp)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      productType: BANK_PRODUCT_TYPES.CERTIFICATE,
+      productKey: 'certificate',
+      isCreditCard: false,
+      isLoan: false,
+    };
+  }
+
+  if (
+    /\b(?:ahorro\s+programado|plan\s+de\s+ahorro|ahorro\s+navide[ñn]o|meta\s+de\s+ahorro)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      productType: BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS,
+      productKey: 'scheduled_savings',
+      isCreditCard: false,
+      isLoan: false,
+    };
+  }
+
+  if (
+    !/\bcuentas?\s+de\s+ahorros?\b|\bahorro\b/i.test(combined) &&
+    /\b(?:cuenta\s+de\s+inversi[oó]n|inversi[oó]n\s+tradicional|inversi[oó]n|inversion)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      productType: BANK_PRODUCT_TYPES.INVESTMENT,
+      productKey: 'investment',
+      isCreditCard: false,
+      isLoan: false,
+    };
+  }
+
+  if (
+    /\b(?:tarjeta\s+de\s+d[eé]bito|(?:visa|mastercard)\s+d[eé]bito|cuenta\s+de\s+d[eé]bito|^d[eé]bito$)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      productType: BANK_PRODUCT_TYPES.DEBIT,
+      productKey: 'debit',
+      isCreditCard: false,
+      isLoan: false,
+    };
+  }
+
+  if (
+    /\b(?:efectivo|billetera|cash|tigo\s+money|tengo|dilo|kash)\b/i.test(combined)
+  ) {
+    return {
+      productType: BANK_PRODUCT_TYPES.CASH,
+      productKey: 'cash',
+      isCreditCard: false,
+      isLoan: false,
+    };
+  }
+
+  if (
     /\b(?:tarjeta\s+de\s+cr[eé]dito|tarjetas\s+de\s+cr[eé]dito|tarjeta\s+personales|hn\s*-\s*tarjeta|american\s+express|amex|mastercard|mcard|visa|credomatic\s+card|cashback|lifemiles|blue\s+amex)\b/i.test(
       combined
     ) ||
-    (digits.length === 4 && !/\b(?:cuenta|ahorro|cheque|pr[eé]stamo)\b/i.test(combined))
+    (digits.length === 4 && !/\b(?:cuenta|ahorro|cheque|pr[eé]stamo|d[eé]bito|inversi[oó]n)\b/i.test(combined))
   ) {
     return {
       productType: BANK_PRODUCT_TYPES.CREDIT_CARD,
@@ -172,8 +277,19 @@ export const HYBRID_ACCOUNT_ITEM_JSON_SCHEMA = Object.freeze({
     },
     productType: {
       type: 'STRING',
-      enum: ['Ahorro', 'Cheques', 'Tarjeta de Crédito', 'Préstamo'],
-      description: 'Clasificación canónica del producto: "Ahorro", "Cheques", "Tarjeta de Crédito" o "Préstamo"',
+      enum: [
+        'Débito',
+        'Ahorro',
+        'Certificado',
+        'Ahorro Programado',
+        'Inversión',
+        'Cheques',
+        'Tarjeta de Crédito',
+        'Préstamo',
+        'Efectivo / Billetera',
+      ],
+      description:
+        'Clasificación canónica del producto: "Débito", "Ahorro", "Certificado", "Ahorro Programado", "Inversión", "Cheques", "Tarjeta de Crédito", "Préstamo" o "Efectivo / Billetera"',
     },
     currency: {
       type: 'STRING',
@@ -251,8 +367,16 @@ export const HYBRID_EXTRACTOR_SYSTEM_PROMPT = [
   '',
   'REGLAS ESTRICTAS DE SALIDA JSON (`accountsList` y `transactionsList` — EXTRACCIÓN COMPLETA DE N ELEMENTOS SIN LÍMITE):',
   '1. Devuelve SIEMPRE un JSON válido con los arreglos `accountsList` y `transactionsList`.',
-  '2. PROCESA TODOS LOS BLOQUES PRESENTES EN LA IMAGEN O PDF SIN TRUNCAR AL LLEGAR A 2 ELEMENTOS:',
-  '   - Continúa escaneando después de los encabezados "Cuentas personales", "Cuentas bancarias", "Tarjetas personales", "Tarjetas de crédito" y "Préstamos", agregando CADA fila o bloque encontrado al arreglo `accountsList`.',
+  '2. PROCESA TODOS LOS BLOQUES Y SECCIONES PRESENTES EN LA IMAGEN O PDF SIN TRUNCAR AL LLEGAR A 2 ELEMENTOS:',
+  '   - Lee SIEMPRE el logotipo o encabezado superior de la imagen para identificar el banco (`bankName`, ej. "DAVIVIENDA", "Ficohsa", "Banco Promerica", "BAC Credomatic", "Banco Atlántida").',
+  '   - Continúa escaneando TODAS las secciones ("Cuentas de ahorro", "Cuentas personales", "Cuentas bancarias", "Dabuenavida", "Certificados", "Tarjetas personales", "Tarjetas de crédito" y "Préstamos"), agregando CADA fila o bloque encontrado al arreglo `accountsList`.',
+  '   - Ejemplo de referencia (Davivienda "Mis productos" - 3 tipos / 4 cuentas en `accountsList`):',
+  '     * Sección "Cuentas de ahorro" -> 2 cuentas con `productType: "Ahorro"` y sus números exactos de la columna `N° CUENTA` (ej. `1012048029` y `1780081039`).',
+  '     * Sección "Dabuenavida" -> 1 cuenta con `productType: "Certificado"` y su `SALDO ACUMULADO` (omitiendo `CUOTA`).',
+  '     * Sección "Préstamos" -> 1 cuenta con `productType: "Préstamo"`, `isLoan: true`, su número de `N° PRÉSTAMO` (ej. `1533044617`) y su `SALDO` (omitiendo `CUOTA`).',
+  '   - Ejemplo de referencia (Ficohsa Interbanca / Tarjetas con cuenta abajo y moneda+saldo juntos):',
+  '     * Cada tarjeta tiene el TIPO arriba ("CUENTA DE AHORROS"), el alias ("Planilla -NO USAR" / "Personaliza"), país/titular, el número de cuenta ABAJO (ej. `200011910709`, `200017565574`, `00123510733`, `200021559589`) y moneda+saldo juntos ("HNL 0.00", "USD 44.50", "USD 1,561.98", "HNL 4,207.18").',
+  '     * Cuando aparezcan múltiples columnas de saldo en la misma tarjeta ("Saldo total", "Saldo en reserva", "Saldo pignorado", "Saldo disponible"), usa el "Saldo disponible" (última columna).',
   '   - Ejemplo de referencia (BAC Credomatic - 5 posiciones completas que DEBEN extraerse en su totalidad):',
   '     1) Cuenta bancaria `726935871` -> L 401.28 HNL',
   '     2) Cuenta bancaria `751666931` -> $ 3,705.95 USD',
@@ -260,10 +384,10 @@ export const HYBRID_EXTRACTOR_SYSTEM_PROMPT = [
   '     4) Tarjeta AMEX `3244` -> L 8,154.03 HNL (y $ 0.00 USD)',
   '     5) Tarjeta MCARD `0618` -> L 46,852.97 HNL (y $ 11.49 USD)',
   '3. Para cada producto en `accountsList`, extrae:',
-  '   - `bankName`: Nombre del banco.',
-  '   - `accountNumber`: Número de cuenta/préstamo completo o últimos 4 dígitos de la tarjeta.',
+  '   - `bankName`: Nombre del banco (leído del banner/encabezado superior).',
+  '   - `accountNumber`: Número de cuenta/préstamo completo tal como aparece en la columna `N° CUENTA` / `N° PRÉSTAMO` (o últimos 4 dígitos en tarjeta).',
   '   - `accountType`: Nombre completo del producto.',
-  '   - `productType`: Uno de ["Ahorro", "Cheques", "Tarjeta de Crédito", "Préstamo"].',
+  '   - `productType`: Uno de ["Débito", "Ahorro", "Certificado", "Ahorro Programado", "Inversión", "Cheques", "Tarjeta de Crédito", "Préstamo", "Efectivo / Billetera"].',
   '   - `currency`: "HNL" (si dice L, LPS, HNL, Lempiras) o "USD" (si dice $, US$, USD, Dólares).',
   '   - `currentBalance`: Número Float sanitizando obligatoriamente las comas de miles `,` (ej. "3,901.33" -> 3901.33).',
   '4. SOPORTE MULTIPRODUCTO Y DOBLE SALDO (HNL / USD):',
@@ -299,7 +423,16 @@ function matchCanonicalBankFromString(text) {
   if (lower.includes('occidente') || /\b21-\d{3}-\d{6}-\d\b/.test(lower)) {
     return 'Banco de Occidente';
   }
-  if (lower.includes('davivienda') || lower.includes('dabuenavida')) return 'Davivienda';
+  if (
+    lower.includes('davivienda') ||
+    /daviv[il1]end|oaviviend|dav[il1]v[il1]en|dabuenav[il1]da|dabuenav|t\/capitalizaci/i.test(lower) ||
+    (/alias\s+favorito/i.test(lower) &&
+      /saldo\s+disponible|saldo\s+acumulado|pr[oó]ximo\s+pago|s\/libreta|n[°ºo.]?\s*pr[eé]stamo/i.test(lower)) ||
+    (/cuenta\s+de\s+inversi[oó]n\s*s\/libreta|inversi[oó]n\s+tradicional/i.test(lower) &&
+      /cuentas\s+de\s+ahorro|pr[eé]stamos/i.test(lower))
+  ) {
+    return 'Davivienda';
+  }
   if (lower.includes('lafise')) return 'Banco Lafise';
   if (lower.includes('banrural')) return 'Banrural';
   if (lower.includes('banhcafe') || lower.includes('banhcafé')) {
@@ -362,8 +495,20 @@ export function normalizeHybridBankName(rawBank, contextHint = '', country = '')
 
   const combined = `${raw} ${hint}`.toLowerCase();
 
-  // Priorización regional cuando `country === "HN"` (Atlántida, BAC, Ficohsa, Promerica, Banpaís)
+  // Priorización regional cuando `country === "HN"` (Atlántida, BAC, Ficohsa, Promerica, Davivienda, Banpaís)
   if (targetCountry === 'HN') {
+    if (
+      combined.includes('davivienda') ||
+      /daviv[il1]end|oaviviend|dav[il1]v[il1]en|dabuenav[il1]da|dabuenav|t\/capitalizaci/i.test(combined) ||
+      (/alias\s+favorito/i.test(combined) &&
+        /saldo\s+disponible|saldo\s+acumulado|pr[oó]ximo\s+pago|s\/libreta|n[°ºo.]?\s*pr[eé]stamo/i.test(
+          combined
+        )) ||
+      (/cuenta\s+de\s+inversi[oó]n\s*s\/libreta|inversi[oó]n\s+tradicional/i.test(combined) &&
+        /cuentas\s+de\s+ahorro|pr[eé]stamos/i.test(combined))
+    ) {
+      return 'Davivienda';
+    }
     if (combined.includes('atlantida') || combined.includes('atlántida')) return 'Banco Atlántida';
     if (
       /\bbac\b/.test(combined) ||
@@ -418,7 +563,16 @@ export function normalizeHybridBankName(rawBank, contextHint = '', country = '')
     return 'Banpaís (Banco del País)';
   }
   if (combined.includes('occidente')) return 'Banco de Occidente';
-  if (combined.includes('davivienda')) return 'Davivienda';
+  if (
+    combined.includes('davivienda') ||
+    /daviv[il1]end|oaviviend|dabuenav[il1]da|dabuenav|t\/capitalizaci/i.test(combined) ||
+    (/alias\s+favorito/i.test(combined) &&
+      /saldo\s+disponible|saldo\s+acumulado|pr[oó]ximo\s+pago|s\/libreta|n[°ºo.]?\s*pr[eé]stamo/i.test(
+        combined
+      ))
+  ) {
+    return 'Davivienda';
+  }
   if (combined.includes('lafise')) return 'Banco Lafise';
 
   if (raw && raw.length >= 3 && !/^\d+$/.test(raw) && !/\n/.test(raw)) {
@@ -750,13 +904,41 @@ export async function runTesseractLocalOcr(fileOrDataUrl, options = {}) {
 
     try {
       options.onProgress?.('Ejecutando OCR local con Tesseract.js...', 40);
+      let recognitionTarget = fileOrDataUrl;
+      if (
+        !isPdf &&
+        typeof document !== 'undefined' &&
+        typeof createImageBitmap === 'function' &&
+        (fileOrDataUrl instanceof Blob || (typeof File !== 'undefined' && fileOrDataUrl instanceof File))
+      ) {
+        try {
+          const bitmap = await createImageBitmap(fileOrDataUrl);
+          if (bitmap.width > 0 && bitmap.height > 0 && bitmap.width < 1500) {
+            const scale = bitmap.width < 900 ? 2.2 : 1.6;
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(bitmap.width * scale);
+            canvas.height = Math.round(bitmap.height * scale);
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.imageSmoothingEnabled = true;
+              ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+              recognitionTarget = canvas;
+            }
+          }
+          bitmap.close?.();
+        } catch {
+          recognitionTarget = fileOrDataUrl;
+        }
+      }
       const TesseractModule = await import(
         'https://cdn.jsdelivr.net/npm/tesseract.js@5/+esm'
       );
       const Tesseract = TesseractModule.default || TesseractModule;
       const worker = await Tesseract.createWorker('spa+eng', 1);
       try {
-        const recognition = await worker.recognize(fileOrDataUrl);
+        const recognition = await worker.recognize(recognitionTarget);
         const text = String(recognition?.data?.text || '').trim();
         const rawConf = recognition?.data?.confidence;
         return {
@@ -814,7 +996,7 @@ export function parseMultiProductBankText(rawText, options = {}) {
   let currentSection = '';
 
   const amountPattern =
-    /(?:(LPS|HNL|GTQ|NIO|CRC|MXN|USD|US\$|\$|L\.?|Q\.?|C\$|₡)\s*(\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,9}\.\d{2})(?:\s*(?:LPS|HNL|GTQ|NIO|CRC|MXN|USD))?|(\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,9}\.\d{2})\s*(LPS|HNL|GTQ|NIO|CRC|MXN|USD|US\$|\$|L\.?|Q\.?|C\$|₡))/gi;
+    /(?:(LPS|HNL|GTQ|NIO|CRC|MXN|USD|US\$|\$|L\.?|Q\.?|C\$|₡)\s*(\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,9}\.\d{2})(?:\s*(?:LPS|HNL|GTQ|NIO|CRC|MXN|USD)(?!\s*\d))?|(\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,9}\.\d{2})\s*(LPS|HNL|GTQ|NIO|CRC|MXN|USD|US\$|\$|L\.?|Q\.?|C\$|₡))/gi;
 
   const extractAmountsFromStr = (str) =>
     [...String(str || '').matchAll(amountPattern)].map((m) => ({
@@ -829,7 +1011,13 @@ export function parseMultiProductBankText(rawText, options = {}) {
       accountsList.length,
       bankName
     );
-    const key = `${norm.accountNumber}::${norm.currency}::${norm.productType}::${norm.currentBalance}`;
+    const cleanDigits = String(norm.accountNumber || '').replace(/\D/g, '');
+    // Garantizar cuenta única por número normalizado (permitiendo doble moneda solo en tarjetas con expandDual activo)
+    const key = cleanDigits
+      ? norm.isCreditCard && expandDual
+        ? `${cleanDigits}::${norm.currency}`
+        : `${cleanDigits}`
+      : `${norm.bankName.toLowerCase()}::${norm.accountType.toLowerCase()}::${norm.currency}::${norm.productType}`;
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
       accountsList.push(norm);
@@ -837,111 +1025,445 @@ export function parseMultiProductBankText(rawText, options = {}) {
   };
 
   // --- Parsers especializados para los 6 formatos bancarios entrenados ---
-  // 1) Banco Ficohsa Web (Interbanca: múltiples tarjetas "CUENTA DE AHORROS" con Saldo total / Saldo disponible)
-  if (
-    /CUENTA\s+DE\s+AHORROS/i.test(cleanedText) &&
-    /Saldo\s+disponible/i.test(cleanedText) &&
-    (/Saldo\s+en\s+reserva/i.test(cleanedText) || /Saldo\s+pignorado/i.test(cleanedText) || /Todos\s+mis\s+productos/i.test(cleanedText))
-  ) {
-    const ficohsaBlocks = cleanedText.split(/(?=CUENTA\s+DE\s+AHORROS\b)/i).filter((b) =>
-      /CUENTA\s+DE\s+AHORROS/i.test(b)
-    );
-    for (const block of ficohsaBlocks) {
-      const accNumMatch = block.match(/\b(\d{9,16})\b/);
-      if (!accNumMatch) continue;
-      const accNum = accNumMatch[1];
-      const dispMatch = block.match(
-        /Saldo\s+disponible[\s\S]{0,40}?(HNL|USD|LPS)\s*(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/i
+  // 1) Banco Ficohsa Web (Interbanca: tarjetas horizontales con TIPO arriba, cuenta ABAJO y Moneda+Saldo juntos en múltiples columnas)
+  const isFicohsaCardList =
+    /(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CUENTA\s+CORRIENTE)/i.test(cleanedText) &&
+    (/ficohsa/i.test(cleanedText) ||
+      /Todos\s+mis\s+productos/i.test(cleanedText) ||
+      /Todas\s+las\s+monedas/i.test(cleanedText) ||
+      /Saldo\s+en\s+reserva/i.test(cleanedText) ||
+      /Saldo\s+pignorado/i.test(cleanedText));
+
+  if (isFicohsaCardList) {
+    const extractFicohsaAmounts = (str) => {
+      // Normalizar errores OCR comunes en códigos de moneda junto al saldo (HNI/HN1 -> HNL, US0/U5D -> USD)
+      const normalizedStr = String(str || '')
+        .replace(/\b(?:HNI|HN1|HNL\.)\s*(?=\d)/gi, 'HNL ')
+        .replace(/\b(?:US0|U5D|USD\.)\s*(?=\d)/gi, 'USD ')
+        .replace(/\b(?:1PS|LP\$)\s*(?=\d)/gi, 'LPS ');
+      return extractAmountsFromStr(normalizedStr);
+    };
+
+    const extractFicohsaAccNum = (str) => {
+      const stripped = String(str || '')
+        .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, ' ')
+        .replace(/\b\d{1,3}(?:,\d{3})*\.\d{2}\b/g, ' ')
+        .replace(/\b\d+\.\d{2}\b/g, ' ');
+      const direct = stripped.match(/\b(\d{8,16})\b/);
+      if (direct) return direct[1];
+      const splitNum = stripped.match(/\b(\d{4,6})\s+(\d{4,8})\b/);
+      if (splitNum) {
+        const joined = `${splitNum[1]}${splitNum[2]}`;
+        if (joined.length >= 8 && joined.length <= 16) return joined;
+      }
+      return '';
+    };
+
+    const pickFicohsaAvailableBalance = (amtsList) => {
+      if (!Array.isArray(amtsList) || amtsList.length === 0) {
+        return { currency: targetCountry === 'HN' ? 'HNL' : regionalConfig.currency || 'HNL', balance: 0 };
+      }
+      // En Ficohsa Interbanca las 4 columnas son: Saldo total | Saldo en reserva | Saldo pignorado | Saldo disponible.
+      // Si están presentes las 4 columnas (o las 2 principales Total+Disponible), la última columna es el Saldo disponible.
+      if (amtsList.length >= 4) {
+        return amtsList[amtsList.length - 1];
+      }
+      const nonZero = amtsList.filter((a) => a.balance > 0);
+      if (nonZero.length > 0) {
+        return nonZero[nonZero.length - 1];
+      }
+      return amtsList[amtsList.length - 1];
+    };
+
+    const ficohsaBlocks = cleanedText
+      .split(
+        /(?=(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CUENTA\s+CORRIENTE|TARJETA\s+DE\s+CR[EÉ]DITO|PR[EÉ]STAMO|CERTIFICADO)\b)/i
+      )
+      .filter((b) =>
+        /^(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CUENTA\s+CORRIENTE|TARJETA\s+DE\s+CR[EÉ]DITO|PR[EÉ]STAMO|CERTIFICADO)\b/i.test(
+          b.trim()
+        )
       );
-      const fallbackAmt = extractAmountsFromStr(block);
-      const chosenAmt = dispMatch
-        ? {
-            currency: normalizeTemplateCurrency(dispMatch[1], targetCountry),
-            balance: sanitizeNumericAmount(dispMatch[2]),
-          }
-        : fallbackAmt[fallbackAmt.length - 1] || { currency: 'HNL', balance: 0 };
-      const blockLines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const aliasLine =
-        blockLines.find(
-          (l) =>
-            !/^(?:CUENTA\s+DE\s+AHORROS|Saldo|HNL|USD|Honduras|Panam[aá]|\d{8,})/i.test(l) &&
-            l.length >= 3 &&
-            l.length <= 42
-        ) || 'Personaliza';
-      const countryTag = /\bPanam[aá]\b/i.test(block)
+
+    // Extraer todas las tarjetas con su número (abajo) y sus montos (moneda + saldo juntos)
+    const parsedCards = [];
+    for (const block of ficohsaBlocks) {
+      const accNum = extractFicohsaAccNum(block);
+      if (!accNum) continue;
+
+      const blockAmts = extractFicohsaAmounts(block);
+      const headerMatch = block.match(
+        /^(CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CUENTA\s+CORRIENTE|TARJETA\s+DE\s+CR[EÉ]DITO|PR[EÉ]STAMO|CERTIFICADO)/i
+      );
+      const rawCardHeader = headerMatch ? headerMatch[1].trim() : 'CUENTA DE AHORROS';
+      const cardClass = classifyBankProductType(rawCardHeader, accNum);
+
+      const blockLines = block
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      let aliasLine = '';
+      for (const rawLine of blockLines) {
+        if (/^(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CUENTA\s+CORRIENTE|TARJETA\s+DE\s+CR[EÉ]DITO|PR[EÉ]STAMO|CERTIFICADO)\b/i.test(rawLine)) {
+          continue;
+        }
+        // Limpiar columnas de etiquetas de saldo y montos que Tesseract pueda poner en la misma línea horizontal
+        const cleanedLine = rawLine
+          .replace(/Saldo\s+(?:total|en\s+reserva|pignorado|disponible)[\s\S]*$/i, '')
+          .replace(/(?:HNL|USD|LPS|HNI|US0)\s*[\d,]+\.\d{2}/gi, '')
+          .replace(/\b\d{8,16}\b/g, '')
+          .replace(/[|•:]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (
+          cleanedLine.length >= 3 &&
+          cleanedLine.length <= 42 &&
+          !/^(?:Honduras|Panam[aá]|Saldo|HNL|USD|LPS|Todos\s+mis|Todas\s+las|Buscar|\d+)/i.test(
+            cleanedLine
+          )
+        ) {
+          aliasLine = cleanedLine;
+          break;
+        }
+      }
+      if (!aliasLine) aliasLine = 'Personaliza';
+
+      const countryTag = /\bPanam[aá](?![a-zA-Z])/i.test(block)
         ? ' (Panamá)'
         : /\bHonduras\b/i.test(block)
           ? ' (Honduras)'
           : '';
+      const baseTypeTitle =
+        cardClass.productType === BANK_PRODUCT_TYPES.CHECKING
+          ? 'Cuenta de Cheques'
+          : cardClass.productType === BANK_PRODUCT_TYPES.CREDIT_CARD
+            ? 'Tarjeta de Crédito'
+            : cardClass.productType === BANK_PRODUCT_TYPES.LOAN
+              ? 'Préstamo'
+              : cardClass.productType === BANK_PRODUCT_TYPES.CERTIFICATE
+                ? 'Certificado'
+                : 'Cuenta de Ahorros';
+
+      parsedCards.push({
+        accNum,
+        blockAmts,
+        cardClass,
+        accountType: `${baseTypeTitle} · ${aliasLine}${countryTag}`,
+      });
+    }
+
+    // Si Tesseract separó columnas verticalmente (tarjetas a la izquierda sin montos, montos agrupados al final/derecha),
+    // emparejar los bloques de saldos con cada tarjeta en orden
+    const cardsMissingAmts = parsedCards.filter((c) => c.blockAmts.length === 0);
+    if (parsedCards.length > 0 && cardsMissingAmts.length > 0) {
+      const allDocAmts = extractFicohsaAmounts(cleanedText);
+      if (allDocAmts.length >= parsedCards.length) {
+        const perCard = Math.max(1, Math.floor(allDocAmts.length / parsedCards.length));
+        for (let idx = 0; idx < parsedCards.length; idx += 1) {
+          if (parsedCards[idx].blockAmts.length === 0) {
+            const slice = allDocAmts.slice(idx * perCard, (idx + 1) * perCard);
+            parsedCards[idx].blockAmts = slice;
+          }
+        }
+      }
+    }
+
+    for (const card of parsedCards) {
+      const chosenAmt = pickFicohsaAvailableBalance(card.blockAmts);
       addAccountEntry({
         bankName: 'Banco Ficohsa',
-        accountType: `Cuenta de Ahorros · ${aliasLine}${countryTag}`,
-        productType: BANK_PRODUCT_TYPES.SAVINGS,
-        accountNumber: accNum,
+        accountType: card.accountType,
+        productType: card.cardClass.productType,
+        accountNumber: card.accNum,
         currency: chosenAmt.currency,
         currentBalance: chosenAmt.balance,
-        isCreditCard: false,
-        isLoan: false,
+        isCreditCard: card.cardClass.isCreditCard,
+        isLoan: card.cardClass.isLoan,
       });
     }
   }
 
-  // 2) Banco Davivienda Web ("Mis productos": Cuentas de ahorro, Dabuenavida y Préstamos)
-  if (
+  // 2) Banco Davivienda Web ("Mis productos": Cuentas de ahorro, Dabuenavida / Certificados y Préstamos)
+  const isDaviviendaScreen =
     accountsList.length === 0 &&
-    (/DAVIVIENDA/i.test(cleanedText) || /Dabuenavida/i.test(cleanedText)) &&
-    (/Cuentas\s+de\s+ahorro/i.test(cleanedText) || /Dabuenavida/i.test(cleanedText) || /Pr[eé]stamos/i.test(cleanedText))
-  ) {
-    let davSection = 'Ahorro';
-    for (let idx = 0; idx < lines.length; idx += 1) {
-      const l = lines[idx];
-      if (/^Cuentas\s+de\s+ahorro\b/i.test(l)) {
-        davSection = 'Ahorro';
-        continue;
-      }
-      if (/^Dabuenavida\b/i.test(l)) {
-        davSection = 'Dabuenavida';
-        continue;
-      }
-      if (/^Pr[eé]stamos\b/i.test(l)) {
-        davSection = 'Préstamo';
-        continue;
-      }
-      if (/^(?:TIPO|ALIAS|N°|SALDO|VENCIMIENTO|CUOTA|Mis\s+productos)/i.test(l)) continue;
+    (/daviv[il1]end|oaviviend|dav[il1]v[il1]en|dabuenav[il1]da|dabuenav|t\/capitalizaci/i.test(
+      cleanedText
+    ) ||
+      (/alias\s+favorito/i.test(cleanedText) &&
+        /cuentas\s+de\s+ahorro|pr[eé]stamos|saldo\s+disponible|saldo\s+acumulado|n[°ºo.]?\s*pr[eé]stamo/i.test(
+          cleanedText
+        )) ||
+      (/cuentas\s+de\s+ahorro/i.test(cleanedText) &&
+        /s\/libreta|inversi[oó]n\s+tradicional|auto\s+0\s+pago/i.test(cleanedText)));
 
-      const davAmtMatches = [
-        ...l.matchAll(/(LPS|HNL|USD|US\$|\$|L\.?)\s*(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/gi),
+  if (isDaviviendaScreen) {
+    const isDavHeaderLine = (lineStr) =>
+      /^(?:mis\s+productos|consultas|transferencias|pagos|cuentas|cuentas\s+de\s+ahorro|dabuenav[il1]da|pr[eé]stamos?|tipo(?:\s+alias.*)?|alias\s*favorito|n[°ºo.]?\s*(?:cuenta|pr[eé]stamo)|saldo(?:\s+disponible|\s+acumulado)?|vencimiento|plazo|cuota|pr[oó]ximo\s*pago|daviv[il1]end\w*)$/i.test(
+        String(lineStr || '')
+          .replace(/^[v^<>•*|\-\s]+/, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      ) ||
+      (/\bTIPO\b/i.test(lineStr) && /\b(?:ALIAS|CUENTA|SALDO|VENCIMIENTO|CUOTA|PR[EÉ]STAMO)\b/i.test(lineStr));
+
+    const extractDavAmounts = (textChunk) => {
+      const tagged = [
+        ...String(textChunk || '').matchAll(
+          /(LPS|Lps|LP\$|1PS|HNL|USD|US\$|\$|L\.?)\s*(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/gi
+        ),
       ].map((m) => ({
         rawMatch: m[0],
-        currency: normalizeTemplateCurrency(m[1], targetCountry),
+        currency: normalizeTemplateCurrency(
+          /^(?:LP\$|1PS|Lps)$/i.test(m[1]) ? 'LPS' : m[1],
+          targetCountry
+        ),
         balance: sanitizeNumericAmount(m[2]),
       }));
-      const amts = davAmtMatches.length > 0 ? davAmtMatches : extractAmountsFromStr(l);
-      if (amts.length === 0) continue;
-      // En Davivienda el saldo real/acumulado siempre es la última columna numérica (después de CUOTA)
-      const finalAmt = amts[amts.length - 1];
-      const numMatch = l.match(/\b(\d{8,14})\b/);
-      let label = l;
-      for (const a of amts) label = label.replace(a.rawMatch, ' ');
-      label = label
+      if (tagged.length > 0) return tagged;
+      return [...String(textChunk || '').matchAll(/\b(\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2})\b/g)].map(
+        (m) => ({
+          rawMatch: m[0],
+          currency: targetCountry === 'HN' ? 'HNL' : regionalConfig.currency || 'HNL',
+          balance: sanitizeNumericAmount(m[1]),
+        })
+      );
+    };
+
+    const extractDavAccountNums = (textChunk) => {
+      const stripped = String(textChunk || '')
+        .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, ' ')
+        .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ')
+        .replace(/\b\d{1,3}(?:,\d{3})*\.\d{2}\b/g, ' ')
+        .replace(/\b\d+\.\d{2}\b/g, ' ');
+      const found = [];
+      for (const m of stripped.matchAll(/\b(\d{8,14})\b/g)) {
+        if (!found.includes(m[1])) found.push(m[1]);
+      }
+      if (found.length === 0) {
+        // Tolerar un espacio OCR accidental dentro de un número de 10 dígitos (ej. "101204 8029")
+        for (const m of stripped.matchAll(/\b(\d{4,6})\s+(\d{4,6})\b/g)) {
+          const joined = `${m[1]}${m[2]}`;
+          if (joined.length >= 8 && joined.length <= 14 && !found.includes(joined)) {
+            found.push(joined);
+          }
+        }
+      }
+      return found;
+    };
+
+    const cleanDavLabel = (rawTextChunk, fallbackLabel) => {
+      let cleaned = String(rawTextChunk || '');
+      cleaned = cleaned
+        .replace(/(?:LPS|Lps|LP\$|1PS|HNL|USD|US\$|\$|L\.?)\s*\d{1,3}(?:,\d{3})*\.\d{2}/gi, ' ')
+        .replace(/(?:LPS|Lps|LP\$|1PS|HNL|USD|US\$|\$|L\.?)\s*\d+\.\d{2}/gi, ' ')
+        .replace(/\b\d{1,3}(?:,\d{3})+\.\d{2}\b/g, ' ')
         .replace(/\b\d{8,14}\b/g, ' ')
-        .replace(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/g, ' ')
-        .replace(/\bBARAHONA\s+MAUREE[N]?\b/gi, ' ')
-        .replace(/[|]+/g, ' ')
+        .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, ' ')
+        .replace(/\b(?:TIPO|ALIAS\s+FAVORITO|N[°ºo.]?\s*CUENTA|N[°ºo.]?\s*PR[EÉ]STAMO|SALDO\s+DISPONIBLE|SALDO\s+ACUMULADO|VENCIMIENTO|PLAZO|CUOTA|PR[OÓ]XIMO\s+PAGO|SALDO)\b/gi, ' ')
+        .replace(/\bBARAHONA\s*MAUREE[N]?\b/gi, ' ')
+        .replace(/\b(?:BARAHONA|MAUREEN|MAUREE)\b/gi, ' ')
+        .replace(/[|•^<>]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
+      return cleaned.length >= 3 ? cleaned : fallbackLabel;
+    };
 
-      const isLoanRow = davSection === 'Préstamo' || /AUTO\s+0\s+PAGO|PR[EÉ]STAMO/i.test(label);
-      addAccountEntry({
-        bankName: 'Davivienda',
-        accountType: label || (isLoanRow ? 'Préstamo Davivienda' : 'Cuenta Davivienda'),
-        productType: isLoanRow ? BANK_PRODUCT_TYPES.LOAN : BANK_PRODUCT_TYPES.SAVINGS,
-        accountNumber: numMatch ? numMatch[1] : davSection === 'Dabuenavida' ? 'DABUENAVIDA' : '',
-        currency: finalAmt.currency,
-        currentBalance: finalAmt.balance,
-        isCreditCard: false,
-        isLoan: isLoanRow,
-      });
+    // Separar las líneas en los 3 bloques de sección: Cuentas de ahorro, Dabuenavida (Certificado) y Préstamos
+    const sectionBuckets = {
+      savings: [],
+      certificate: [],
+      loan: [],
+    };
+    let activeDavBucket = 'savings';
+    for (const rawL of lines) {
+      const strippedLead = rawL.replace(/^[v^<>•*|\-\s]+/, '').trim();
+      const lineHasDataTokens =
+        extractDavAmounts(strippedLead).length > 0 ||
+        /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/.test(strippedLead) ||
+        /\b\d{8,14}\b/.test(strippedLead);
+
+      if (!lineHasDataTokens && /^Cuentas\s+de\s+ahorro\b/i.test(strippedLead)) {
+        activeDavBucket = 'savings';
+        continue;
+      }
+      if (!lineHasDataTokens && /^Dabuenav[il1]da\s*$/i.test(strippedLead)) {
+        activeDavBucket = 'certificate';
+        continue;
+      }
+      if (!lineHasDataTokens && /^Pr[eé]stamos?\s*$/i.test(strippedLead)) {
+        activeDavBucket = 'loan';
+        continue;
+      }
+      // Si el encabezado de sección fue omitido por OCR, detectar por palabra clave única de la fila
+      if (
+        activeDavBucket === 'savings' &&
+        /\b(?:PTM\s+DABUENAV|DABUENAV[IL1]DA|T\/CAPITALIZACI|SALDO\s+ACUMULADO)\b/i.test(strippedLead)
+      ) {
+        activeDavBucket = 'certificate';
+      } else if (
+        activeDavBucket !== 'loan' &&
+        /\b(?:AUTO\s+0\s+PAGO|N[°ºo.]?\s*PR[EÉ]STAMO|PR[OÓ]XIMO\s+PAGO)\b/i.test(strippedLead)
+      ) {
+        activeDavBucket = 'loan';
+      }
+      if (!lineHasDataTokens && isDavHeaderLine(strippedLead)) continue;
+      sectionBuckets[activeDavBucket].push(rawL);
+    }
+
+    // 2A) Sección "Cuentas de ahorro" -> Tipo: Ahorro (soporta celdas envueltas en varias líneas y OCR por columnas)
+    if (sectionBuckets.savings.length > 0) {
+      const savText = sectionBuckets.savings.join('\n');
+      const allSavNums = extractDavAccountNums(savText);
+      const allSavAmts = extractDavAmounts(savText);
+
+      // Intentar agrupar por filas: cada vez que una línea aporta un monto se cierra la fila acumulada
+      const rowChunks = [];
+      let pendingLines = [];
+      for (const sLine of sectionBuckets.savings) {
+        pendingLines.push(sLine);
+        if (extractDavAmounts(sLine).length > 0) {
+          rowChunks.push(pendingLines.join(' '));
+          pendingLines = [];
+        }
+      }
+      if (pendingLines.length > 0 && rowChunks.length > 0) {
+        // Si quedó un número de cuenta o etiqueta colgando tras el último monto, asociarlo si falta número
+        const trailingNums = extractDavAccountNums(pendingLines.join(' '));
+        if (trailingNums.length > 0 && extractDavAccountNums(rowChunks[rowChunks.length - 1]).length === 0) {
+          rowChunks[rowChunks.length - 1] = `${rowChunks[rowChunks.length - 1]} ${pendingLines.join(' ')}`;
+        }
+      }
+
+      const savingsParsed = [];
+      for (let rIdx = 0; rIdx < rowChunks.length; rIdx += 1) {
+        const chunk = rowChunks[rIdx];
+        const chunkAmts = extractDavAmounts(chunk);
+        const chunkNums = extractDavAccountNums(chunk);
+        if (chunkAmts.length === 0) continue;
+        const chosenAmt = chunkAmts[chunkAmts.length - 1];
+        const accNum = chunkNums[0] || allSavNums[rIdx] || '';
+        savingsParsed.push({
+          accountType: cleanDavLabel(chunk, `Cuenta de Ahorro Davivienda ${rIdx + 1}`),
+          accountNumber: accNum,
+          currency: chosenAmt.currency,
+          currentBalance: chosenAmt.balance,
+        });
+      }
+
+      // Rescate si Tesseract separó columnas verticalmente (todos los números juntos y todos los saldos juntos)
+      const targetSavCount = Math.max(savingsParsed.length, allSavNums.length, allSavAmts.length);
+      if (savingsParsed.length < targetSavCount && allSavAmts.length > 0) {
+        // Extraer posibles etiquetas limpias de líneas que no son solo números ni montos
+        const labelCandidates = [];
+        let labelBuf = [];
+        for (const sLine of sectionBuckets.savings) {
+          const isPureNumOrAmt =
+            extractDavAmounts(sLine).length > 0 ||
+            /^\d{8,14}$/.test(sLine.replace(/\s+/g, '')) ||
+            /^(?:BARAHONA|MAUREE[N]?|\s)+$/i.test(sLine);
+          if (isPureNumOrAmt) {
+            if (labelBuf.length > 0) {
+              const joinedLbl = cleanDavLabel(labelBuf.join(' '), '');
+              if (joinedLbl) labelCandidates.push(joinedLbl);
+              labelBuf = [];
+            }
+          } else {
+            labelBuf.push(sLine);
+          }
+        }
+        if (labelBuf.length > 0) {
+          const joinedLbl = cleanDavLabel(labelBuf.join(' '), '');
+          if (joinedLbl) labelCandidates.push(joinedLbl);
+        }
+
+        const totalRows = Math.max(allSavNums.length, allSavAmts.length);
+        for (let k = 0; k < totalRows; k += 1) {
+          const amt = allSavAmts[k] || { currency: 'HNL', balance: 0 };
+          addAccountEntry({
+            bankName: 'Davivienda',
+            accountType:
+              savingsParsed[k]?.accountType ||
+              labelCandidates[k] ||
+              `Cuenta de Ahorro Davivienda ${k + 1}`,
+            productType: BANK_PRODUCT_TYPES.SAVINGS,
+            accountNumber: allSavNums[k] || savingsParsed[k]?.accountNumber || '',
+            currency: amt.currency,
+            currentBalance: amt.balance,
+            isCreditCard: false,
+            isLoan: false,
+          });
+        }
+      } else {
+        for (const savItem of savingsParsed) {
+          addAccountEntry({
+            bankName: 'Davivienda',
+            accountType: savItem.accountType,
+            productType: BANK_PRODUCT_TYPES.SAVINGS,
+            accountNumber: savItem.accountNumber,
+            currency: savItem.currency,
+            currentBalance: savItem.currentBalance,
+            isCreditCard: false,
+            isLoan: false,
+          });
+        }
+      }
+    }
+
+    // 2B) Sección "Dabuenavida" -> Tipo: Certificado (toma SALDO ACUMULADO y omite CUOTA)
+    if (sectionBuckets.certificate.length > 0) {
+      const certText = sectionBuckets.certificate.join(' ');
+      const certAmts = extractDavAmounts(certText);
+      const certNums = extractDavAccountNums(certText);
+      if (certAmts.length > 0) {
+        const finalCertAmt = certAmts[certAmts.length - 1];
+        const certLabel = cleanDavLabel(certText, 'Dabuenavida Certificado');
+        addAccountEntry({
+          bankName: 'Davivienda',
+          accountType: certLabel,
+          productType: BANK_PRODUCT_TYPES.CERTIFICATE,
+          accountNumber: certNums[0] || 'DABUENAVIDA',
+          currency: finalCertAmt.currency,
+          currentBalance: finalCertAmt.balance,
+          isCreditCard: false,
+          isLoan: false,
+        });
+      }
+    }
+
+    // 2C) Sección "Préstamos" -> Tipo: Préstamo (toma N° PRÉSTAMO y SALDO final, omitiendo CUOTA)
+    if (sectionBuckets.loan.length > 0) {
+      const loanText = sectionBuckets.loan.join(' ');
+      const loanAmts = extractDavAmounts(loanText);
+      const loanNums = extractDavAccountNums(loanText);
+      if (loanNums.length > 1 && loanAmts.length >= loanNums.length) {
+        const amtsPerLoan = Math.max(1, Math.floor(loanAmts.length / loanNums.length));
+        for (let lIdx = 0; lIdx < loanNums.length; lIdx += 1) {
+          const sliceEnd = Math.min(loanAmts.length, (lIdx + 1) * amtsPerLoan);
+          const chosenLoanAmt = loanAmts[sliceEnd - 1] || loanAmts[loanAmts.length - 1];
+          addAccountEntry({
+            bankName: 'Davivienda',
+            accountType: cleanDavLabel(loanText, `Préstamo Davivienda ${lIdx + 1}`),
+            productType: BANK_PRODUCT_TYPES.LOAN,
+            accountNumber: loanNums[lIdx],
+            currency: chosenLoanAmt.currency,
+            currentBalance: chosenLoanAmt.balance,
+            isCreditCard: false,
+            isLoan: true,
+          });
+        }
+      } else if (loanAmts.length > 0) {
+        const finalLoanAmt = loanAmts[loanAmts.length - 1];
+        addAccountEntry({
+          bankName: 'Davivienda',
+          accountType: cleanDavLabel(loanText, 'Préstamo Davivienda'),
+          productType: BANK_PRODUCT_TYPES.LOAN,
+          accountNumber: loanNums[0] || '',
+          currency: finalLoanAmt.currency,
+          currentBalance: finalLoanAmt.balance,
+          isCreditCard: false,
+          isLoan: true,
+        });
+      }
     }
   }
 
@@ -1136,17 +1658,23 @@ export function parseMultiProductBankText(rawText, options = {}) {
 
     const prevLine = i > 0 ? lines[i - 1].replace(/^\d+\s*[).]\s*/, '').trim() : '';
     const prevPrevLine = i > 1 ? lines[i - 2].replace(/^\d+\s*[).]\s*/, '').trim() : '';
+    const prev3Line = i > 2 ? lines[i - 3].replace(/^\d+\s*[).]\s*/, '').trim() : '';
     const nextLine = i + 1 < lines.length ? lines[i + 1].replace(/^\d+\s*[).]\s*/, '').trim() : '';
 
+    // Limpiar fechas (DD/MM/YYYY o YYYY-MM-DD) antes de buscar números de cuenta/tarjeta para no confundir un año (2026/2027) con los 4 dígitos de una tarjeta
+    const textWithoutDatesAndAmounts = textWithoutAmounts
+      .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, ' ')
+      .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ');
+
     const lineMaskedCardMatch =
-      textWithoutAmounts.match(/\d{4}-\d{2}[*X•]{2}-[*X•]{4}-(\d{4})/) ||
-      textWithoutAmounts.match(
+      textWithoutDatesAndAmounts.match(/\d{4}-\d{2}[*X•]{2}-[*X•]{4}-(\d{4})/) ||
+      textWithoutDatesAndAmounts.match(
         /(?:(?:AMEX|MCARD|MASTERCARD|VISA|AMERICAN\s+EXPRESS)\s*(?:[*X•.°+-]+\s*-?\s*|-\s*|\s+)(\d{4})\b(?!-[\d*X•])|[*X•]{2,4}-?(\d{4})\b)/i
       );
     const lineAccountNumMatch =
-      textWithoutAmounts.match(/(?:N\.?°?\s*|No\.?\s*|#\s*|`)(\d[\d-]{3,20}\d)`?\b/i) ||
-      textWithoutAmounts.match(/\b(\d{6,20})\b/) ||
-      textWithoutAmounts.match(/\b(\d{4})\b(?!-[\d*X•])/);
+      textWithoutDatesAndAmounts.match(/(?:N\.?°?\s*|No\.?\s*|#\s*|`)(\d[\d-]{3,20}\d)`?\b/i) ||
+      textWithoutDatesAndAmounts.match(/\b(\d{6,20})\b/) ||
+      textWithoutDatesAndAmounts.match(/\b(\d{4})\b(?!-[\d*X•])/);
 
     let resolvedNumber = lineMaskedCardMatch
       ? lineMaskedCardMatch[1] || lineMaskedCardMatch[2]
@@ -1154,37 +1682,70 @@ export function parseMultiProductBankText(rawText, options = {}) {
         ? String(lineAccountNumMatch[1] || '').replace(/-/g, '').trim()
         : '';
 
-    let consumedNextLine = false;
+    let consumedForwardLines = 0;
     let nextLineBrand = '';
 
-    // Si la línea actual tiene el monto (ej. "HN - Tarjeta L8,154.03") pero el número/marca está en `nextLine`
-    // (ej. "AMEX ****-3244 $0.00" o "MCARD ****-0618 $11.49"), fusionar el bloque de 2 líneas
-    if (!resolvedNumber && nextLine) {
-      const nextAmounts = extractAmountsFromStr(nextLine);
-      let nextWithoutAmounts = nextLine;
-      for (const nam of nextAmounts) {
-        nextWithoutAmounts = nextWithoutAmounts.replace(nam.rawMatch, ' ');
-      }
-      const nextCardMatch = nextWithoutAmounts.match(
-        /(?:\b(AMEX|MCARD|MASTERCARD|VISA|AMERICAN\s+EXPRESS)\s*(?:\d{4}-\d{2}[*X•]{2}-[*X•]{4}-|[*X•.°+-]+\s*-?\s*|-\s*|\s+)(\d{4})\b(?!-[\d*X•])|(?:\d{4}-\d{2}[*X•]{2}-[*X•]{4}-|[*X•]{2,4}-?)(\d{4})\b)/i
-      );
-      if (nextCardMatch) {
-        resolvedNumber = nextCardMatch[2] || nextCardMatch[3] || '';
-        nextLineBrand = nextCardMatch[1] || '';
-        amountMatches = [...amountMatches, ...nextAmounts];
-        consumedNextLine = true;
+    // Si la línea actual tiene el monto (moneda + saldo juntos) pero la cuenta está ABAJO (1 a 3 líneas debajo),
+    // explorar hacia adelante hasta encontrar el número de cuenta/tarjeta o topar con otro producto/monto
+    if (!resolvedNumber) {
+      for (let look = 1; look <= 3 && i + look < lines.length; look += 1) {
+        const candLine = lines[i + look].replace(/^\d+\s*[).]\s*/, '').trim();
+        if (!candLine) continue;
+        // Detener si empieza una nueva tarjeta/producto
+        if (
+          /^(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CUENTA\s+CORRIENTE|TARJETA\s+DE\s+CR[EÉ]DITO|PR[EÉ]STAMO|CERTIFICADO|HN\s*-)/i.test(
+            candLine
+          )
+        ) {
+          break;
+        }
+        const candAmounts = extractAmountsFromStr(candLine);
+        let candWithoutAmounts = candLine;
+        for (const cam of candAmounts) {
+          candWithoutAmounts = candWithoutAmounts.replace(cam.rawMatch, ' ');
+        }
+        const candSanitized = candWithoutAmounts
+          .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, ' ')
+          .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ');
+        const candCardMatch = candSanitized.match(
+          /(?:\b(AMEX|MCARD|MASTERCARD|VISA|AMERICAN\s+EXPRESS)\s*(?:\d{4}-\d{2}[*X•]{2}-[*X•]{4}-|[*X•.°+-]+\s*-?\s*|-\s*|\s+)(\d{4})\b(?!-[\d*X•])|(?:\d{4}-\d{2}[*X•]{2}-[*X•]{4}-|[*X•]{2,4}-?)(\d{4})\b)/i
+        );
+        const candPlainAccMatch =
+          candAmounts.length === 0
+            ? candSanitized.match(/(?:cuenta\s*[:#-]?\s*|n\.?°?\s*|no\.?\s*)?(\d{7,20})\b/i)
+            : null;
+
+        if (look === 1 && candCardMatch) {
+          resolvedNumber = candCardMatch[2] || candCardMatch[3] || '';
+          nextLineBrand = candCardMatch[1] || '';
+          amountMatches = [...amountMatches, ...candAmounts];
+          consumedForwardLines = 1;
+          break;
+        }
+        if (candPlainAccMatch) {
+          resolvedNumber = candPlainAccMatch[1];
+          consumedForwardLines = look;
+          break;
+        }
+        // Si esta línea trae montos nuevos sin ser la tarjeta enmascarada de look===1, detener búsqueda
+        if (candAmounts.length > 0) {
+          break;
+        }
       }
     }
 
     if (!resolvedNumber) {
+      const neighborPrev = `${prevLine} ${prevPrevLine}`
+        .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, ' ')
+        .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ');
       const prevMaskedMatch =
-        prevLine.match(/\d{4}-\d{2}[*X•]{2}-[*X•]{4}-(\d{4})/) ||
-        prevLine.match(
+        neighborPrev.match(/\d{4}-\d{2}[*X•]{2}-[*X•]{4}-(\d{4})/) ||
+        neighborPrev.match(
           /(?:(?:AMEX|MCARD|MASTERCARD|VISA|AMERICAN\s+EXPRESS)\s*(?:[*X•.°+-]+\s*-?\s*|-\s*|\s+)(\d{4})\b(?!-[\d*X•])|[*X•]{2,4}-?(\d{4})\b)/i
         );
       const prevAccMatch =
-        prevLine.match(/(?:N\.?°?\s*|No\.?\s*|#\s*)(\d[\d-]{3,20}\d)\b/i) ||
-        prevLine.match(/\b(\d{6,20})\b/);
+        neighborPrev.match(/(?:N\.?°?\s*|No\.?\s*|#\s*)(\d[\d-]{3,20}\d)\b/i) ||
+        neighborPrev.match(/\b(\d{6,20})\b/);
 
       resolvedNumber = prevMaskedMatch
         ? prevMaskedMatch[1] || prevMaskedMatch[2]
@@ -1202,7 +1763,7 @@ export function parseMultiProductBankText(rawText, options = {}) {
       .replace(/\b\d{4,20}\b/g, ' ')
       .replace(/\(\s*y\s*\)/gi, ' ')
       .replace(/->/g, ' ')
-      .replace(/\b(?:saldo|disponible|actual|balance|n\.?°?|no\.?|moneda|total)\b\s*[:|-]?/gi, ' ')
+      .replace(/\b(?:saldo|disponible|en\s+reserva|pignorado|actual|balance|n\.?°?|no\.?|moneda|total)\b\s*[:|-]?/gi, ' ')
       .replace(/[|•:;()]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -1211,31 +1772,47 @@ export function parseMultiProductBankText(rawText, options = {}) {
       labelCandidate = `${labelCandidate} (${nextLineBrand.toUpperCase()})`;
     }
 
-    if (!labelCandidate || labelCandidate.length < 3) {
-      const cleanPrev = prevLine
-        .replace(/\b\d{4,20}\b/g, ' ')
-        .replace(/[|•:;/]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (cleanPrev.length >= 3 && !/^(?:resumen|banca|productos|estado|cuentas|tarjetas)/i.test(cleanPrev)) {
-        labelCandidate = cleanPrev;
-      } else if (prevPrevLine) {
-        const cleanPrevPrev = prevPrevLine
-          .replace(/\b\d{4,20}\b/g, ' ')
+    // Si el label en la línea del monto está vacío o es solo país/titular, mirar 1 a 3 líneas arriba para capturar TIPO (ej. CUENTA DE AHORROS)
+    const isOwnerOrCountryOnly =
+      /^(?:Honduras|Panam[aá]|Guatemala|El\s+Salvador|Costa\s+Rica|Nicaragua)\b/i.test(labelCandidate);
+    if (!labelCandidate || labelCandidate.length < 3 || isOwnerOrCountryOnly) {
+      const aboveCandidates = [prevLine, prevPrevLine, prev3Line];
+      for (const aboveRaw of aboveCandidates) {
+        if (!aboveRaw) continue;
+        if (extractAmountsFromStr(aboveRaw).length > 0) break;
+        const cleanAbove = aboveRaw
+          .replace(/Saldo\s+(?:total|en\s+reserva|pignorado|disponible)[\s\S]*$/i, '')
+          .replace(/\b\d{6,20}\b/g, ' ')
           .replace(/[|•:;/]+/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
         if (
-          cleanPrevPrev.length >= 3 &&
-          !/^(?:resumen|banca|productos|estado|cuentas|tarjetas|buenas)/i.test(cleanPrevPrev)
+          cleanAbove.length >= 3 &&
+          !/^(?:resumen|banca|productos|estado|cuentas\s+personales|tarjetas\s+personales|buenas|todos\s+mis)/i.test(
+            cleanAbove
+          )
         ) {
-          labelCandidate = cleanPrevPrev;
+          labelCandidate =
+            /\b(?:cuenta\s+de\s+ahorros?|cuenta\s+de\s+cheques?|cuenta\s+corriente|tarjeta\s+de\s+cr[eé]dito|pr[eé]stamo|certificado)\b/i.test(
+              cleanAbove
+            )
+              ? cleanAbove
+              : labelCandidate && !isOwnerOrCountryOnly
+                ? labelCandidate
+                : cleanAbove;
+          if (
+            /\b(?:cuenta\s+de\s+ahorros?|cuenta\s+de\s+cheques?|cuenta\s+corriente|tarjeta\s+de\s+cr[eé]dito|pr[eé]stamo|certificado)\b/i.test(
+              cleanAbove
+            )
+          ) {
+            break;
+          }
         }
       }
     }
 
     const classification = classifyBankProductType(
-      `${currentSection} ${labelCandidate} ${line} ${nextLineBrand}`,
+      `${currentSection} ${labelCandidate} ${prevLine} ${prevPrevLine} ${line} ${nextLineBrand}`,
       resolvedNumber
     );
 
@@ -1251,6 +1828,7 @@ export function parseMultiProductBankText(rawText, options = {}) {
 
     // Verificar si se solicitó expandir tarjetas con doble saldo HNL y USD (> 0 en ambas monedas)
     const nonZeroAmounts = amountMatches.filter((a) => a.balance > 0);
+    const distinctCurrencies = new Set(amountMatches.map((a) => a.currency));
     const hasDualCurrencies =
       expandDual &&
       classification.isCreditCard &&
@@ -1272,7 +1850,14 @@ export function parseMultiProductBankText(rawText, options = {}) {
         });
       }
     } else {
-      const chosen = nonZeroAmounts[0] || amountMatches[0];
+      // Si hay múltiples columnas de saldo de la MISMA moneda en la línea (ej. Total | Reserva | Pignorado | Disponible),
+      // tomar el Saldo disponible (última columna si hay >=4 columnas, o el último monto distinto de cero).
+      const chosen =
+        distinctCurrencies.size === 1 && amountMatches.length >= 2
+          ? amountMatches.length >= 4
+            ? amountMatches[amountMatches.length - 1]
+            : nonZeroAmounts[nonZeroAmounts.length - 1] || amountMatches[amountMatches.length - 1]
+          : nonZeroAmounts[0] || amountMatches[0];
       addAccountEntry({
         bankName,
         accountType: finalLabel,
@@ -1286,8 +1871,8 @@ export function parseMultiProductBankText(rawText, options = {}) {
       });
     }
 
-    if (consumedNextLine) {
-      i += 1;
+    if (consumedForwardLines > 0) {
+      i += consumedForwardLines;
     }
   }
 
@@ -1609,17 +2194,21 @@ export async function extractBankDataHybrid(fileOrDataUrl, options = {}) {
     if (templateMatch.matched && templateMatch.accountsList.length > 0) {
       let rawAccounts = templateMatch.accountsList;
 
-      // Si el texto contiene tarjetas con doble saldo HNL/USD (>0 en ambas monedas) o préstamos adicionales,
-      // enriquecer con el parser multiproducto cuando `expandDualCurrencyCards` está activo
-      if (options.expandDualCurrencyCards === true) {
-        const multiParsed = parseMultiProductBankText(ocrText, {
-          defaultBankName: templateMatch.bankName,
-          expandDualCurrencyCards: true,
-          country: targetCountry,
-        });
-        if (multiParsed.accountsList.length > rawAccounts.length) {
-          rawAccounts = multiParsed.accountsList;
-        }
+      // Comparar siempre contra el parser multiproducto para evitar truncamientos o pérdida de números de cuenta/secciones
+      const multiParsed = parseMultiProductBankText(ocrText, {
+        defaultBankName: templateMatch.bankName,
+        expandDualCurrencyCards: options.expandDualCurrencyCards === true,
+        country: targetCountry,
+      });
+      const templateValidNums = rawAccounts.filter((a) => String(a?.accountNumber || '').trim()).length;
+      const multiValidNums = multiParsed.accountsList.filter((a) =>
+        String(a?.accountNumber || '').trim()
+      ).length;
+      if (
+        multiParsed.accountsList.length > rawAccounts.length ||
+        (multiParsed.accountsList.length === rawAccounts.length && multiValidNums > templateValidNums)
+      ) {
+        rawAccounts = multiParsed.accountsList;
       }
 
       const normalizedAccounts = rawAccounts.map((acc, idx) =>

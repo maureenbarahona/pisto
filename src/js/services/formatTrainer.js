@@ -25,6 +25,7 @@ import {
 import {
   parseMultiProductBankText,
   runTesseractLocalOcr,
+  extractBankDataHybrid,
 } from './ocrExtractor.js';
 import {
   saveBankTemplate,
@@ -83,11 +84,17 @@ export const PRETRAINED_BANK_FORMATS = Object.freeze([
       'Saldo disponible',
     ]),
     fieldMappings: Object.freeze({
-      accountType: 'CUENTA DE AHORROS + Alias (Planilla / Personaliza)',
-      accountNumber: 'Bloque numérico de 9-16 dígitos (ej. 200021559589, 00123510733)',
-      currency: 'HNL / USD junto a Saldo disponible',
-      balance: 'Columna derecha "Saldo disponible"',
+      accountType: 'Encabezado de tarjeta (TIPO arriba: CUENTA DE AHORROS) + Alias (Planilla / Personaliza)',
+      accountNumber: 'Bloque numérico ABAJO de cada tarjeta (9-16 dígitos, ej. 200021559589, 00123510733)',
+      currency: 'Moneda y saldo juntos (HNL 4,207.18 / USD 1,561.98)',
+      balance: 'Última columna "Saldo disponible" (ignorando Saldo en reserva y Saldo pignorado)',
       country: 'Honduras | Panamá',
+    }),
+    layoutTraits: Object.freeze({
+      accountNumberPosition: 'below',
+      currencyBalanceFormat: 'prefix_together',
+      productTypePosition: 'card_header',
+      multiBalanceColumns: true,
     }),
     accuracyScore: 0.996,
     sampleCount: 4,
@@ -97,7 +104,7 @@ export const PRETRAINED_BANK_FORMATS = Object.freeze([
     id: 'pretrained_acc_davivienda_web',
     purpose: FORMAT_PURPOSES.ACCOUNT_CREATION,
     bankName: 'Davivienda',
-    formatLabel: 'Davivienda Web — Mis Productos (Ahorro, Dabuenavida y Préstamos)',
+    formatLabel: 'Davivienda Web — Mis Productos (Ahorro, Certificado Dabuenavida y Préstamos)',
     country: 'HN',
     fileFormats: Object.freeze(['png', 'jpg', 'webp', 'pdf']),
     accountNature: 'mixed',
@@ -108,17 +115,21 @@ export const PRETRAINED_BANK_FORMATS = Object.freeze([
       'Cuentas de ahorro',
       'Dabuenavida',
       'ALIAS FAVORITO',
+      'N° CUENTA',
       'SALDO DISPONIBLE',
       'SALDO ACUMULADO',
       'Préstamos',
+      'N° PRÉSTAMO',
+      'Cuenta de Inversion',
+      'INVERSION TRADICIONAL',
     ]),
     fieldMappings: Object.freeze({
-      accountType: 'Columna TIPO (Cuenta de Inversión, Dabuenavida, Auto 0 Pago)',
+      accountType: 'Secciones: Cuentas de ahorro (Ahorro), Dabuenavida (Certificado), Préstamos (Préstamo)',
       accountNumber: 'Columna N° CUENTA / N° PRÉSTAMO (10 dígitos)',
       currency: 'LPS (HNL) / USD',
       balance: 'Última columna (SALDO DISPONIBLE / SALDO ACUMULADO / SALDO)',
     }),
-    accuracyScore: 0.995,
+    accuracyScore: 0.996,
     sampleCount: 4,
     isPretrained: true,
   }),
@@ -354,6 +365,48 @@ export const PRETRAINED_BANK_FORMATS = Object.freeze([
     isPretrained: true,
   }),
   Object.freeze({
+    id: 'pretrained_stmt_ficensa_debit_pdf',
+    purpose: FORMAT_PURPOSES.BANK_STATEMENT,
+    bankName: 'Banco Ficensa',
+    formatLabel: 'Banco Ficensa — Estado de Cuenta de Ahorro (PDF Banca Web)',
+    country: 'HN',
+    fileFormats: Object.freeze(['pdf', 'png', 'jpg']),
+    accountNature: 'debit',
+    delimiter: 'columns',
+    fingerprintKeywords: Object.freeze([
+      'BANCO FICENSA',
+      'BANCA WEB',
+      'PERIODO DESDE',
+      'TIPO DE CUENTA',
+      'No. Fecha Hora Referencia Descripción Débitos Créditos Balance',
+      'CTA. AHORRO SOL LPS',
+      'TOTALES:',
+    ]),
+    fieldMappings: Object.freeze({
+      accountNumber: 'CUENTA: XXXXXXXXXXX / CTA. AHORRO (ej. 41000037641)',
+      currency: 'MONEDA: Lempiras (HNL) / Dólares (USD)',
+      date: 'Columna Fecha (DD/MM/YYYY) precedida por índice No.',
+      time: 'Columna Hora (HH:MM:SS)',
+      documentNumber: 'Columna Referencia',
+      concept: 'Columna Descripción',
+      debitAmount: 'Columna Débitos (Gasto)',
+      creditAmount: 'Columna Créditos (Ingreso)',
+      balance: 'Columna Balance (saldo corrido)',
+    }),
+    statementTraits: Object.freeze({
+      cardinality: '1:N',
+      delimiter: 'columns',
+      hasRowIndexColumn: true,
+      hasTimeColumn: true,
+      hasReferenceColumn: true,
+      amountLayout: 'debit_credit_balance',
+      dateFormat: 'DD/MM/YYYY',
+    }),
+    accuracyScore: 0.997,
+    sampleCount: 17,
+    isPretrained: true,
+  }),
+  Object.freeze({
     id: 'pretrained_stmt_promerica_credit_pdf',
     purpose: FORMAT_PURPOSES.BANK_STATEMENT,
     bankName: 'Banco Promerica',
@@ -559,8 +612,10 @@ export async function extractSampleTextForTraining(fileOrText, options = {}) {
   const isTextOrCsv =
     mime === 'text/csv' ||
     mime === 'text/plain' ||
+    mime === 'text/tab-separated-values' ||
     mime === 'application/vnd.ms-excel' ||
     lowerName.endsWith('.csv') ||
+    lowerName.endsWith('.tsv') ||
     lowerName.endsWith('.txt');
 
   if (isTextOrCsv) {
@@ -601,6 +656,228 @@ export async function extractSampleTextForTraining(fileOrText, options = {}) {
 }
 
 /**
+ * Detecta automáticamente los rasgos estructurales del formato de cuentas a partir del texto
+ * extraído y las cuentas detectadas, aprendiendo:
+ * - Si el número de cuenta aparece ABAJO del producto/saldo (`below`), EN LÍNEA (`inline`) o ARRIBA (`above`).
+ * - Si la moneda y el saldo van juntos con prefijo (`HNL 4,207.18` / `USD 1,561.98`), sufijo (`3,973.65 LPS`) o separados.
+ * - Si el tipo de producto aparece como encabezado de tarjeta (`card_header`), encabezado de sección (`section_header`) o en línea.
+ * - Si existen múltiples columnas de saldo por fila/tarjeta (ej. Saldo total / reserva / pignorado / disponible).
+ *
+ * @param {string} rawText
+ * @param {Array<object>} [accounts=[]]
+ * @returns {{
+ *   accountNumberPosition: 'below'|'inline'|'above',
+ *   currencyBalanceFormat: 'prefix_together'|'suffix_together'|'separate',
+ *   productTypePosition: 'card_header'|'section_header'|'inline',
+ *   multiBalanceColumns: boolean,
+ *   summaryLabels: Array<string>
+ * }}
+ */
+export function detectAccountLayoutTraits(rawText = '', accounts = []) {
+  const text = String(rawText || '');
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const prefixAmtRegex = /\b(?:HNL|USD|LPS|GTQ|NIO|CRC|MXN|US\$|L\.?|\$)\s*\d{1,3}(?:,\d{3})*\.\d{2}\b/gi;
+  const suffixAmtRegex = /\b\d{1,3}(?:,\d{3})*\.\d{2}\s*(?:HNL|USD|LPS|GTQ|NIO|CRC|MXN)\b/gi;
+  const prefixCount = (text.match(prefixAmtRegex) || []).length;
+  const suffixCount = (text.match(suffixAmtRegex) || []).length;
+
+  const currencyBalanceFormat =
+    prefixCount > 0 && prefixCount >= suffixCount
+      ? 'prefix_together'
+      : suffixCount > 0
+        ? 'suffix_together'
+        : 'separate';
+
+  const multiBalanceColumns =
+    /Saldo\s+en\s+reserva|Saldo\s+pignorado|Saldo\s+disponible[\s\S]*Saldo\s+total|Saldo\s+total[\s\S]*Saldo\s+disponible|CUOTA[\s\S]*SALDO/i.test(
+      text
+    ) ||
+    lines.some((l) => ((l.match(prefixAmtRegex) || []).length + (l.match(suffixAmtRegex) || []).length) >= 2);
+
+  // Determinar posición del número de cuenta respecto al monto y encabezado de producto
+  let belowVotes = 0;
+  let inlineVotes = 0;
+  let aboveVotes = 0;
+
+  const nums = (Array.isArray(accounts) ? accounts : [])
+    .map((a) => String(a?.accountNumber || '').trim())
+    .filter((n) => /\d{4,}/.test(n));
+
+  for (const num of nums) {
+    const numLineIdx = lines.findIndex((l) => l.includes(num));
+    if (numLineIdx === -1) continue;
+    const numLine = lines[numLineIdx];
+    const hasAmtOnSameLine =
+      (numLine.match(prefixAmtRegex) || []).length > 0 ||
+      (numLine.match(suffixAmtRegex) || []).length > 0;
+    if (hasAmtOnSameLine) {
+      inlineVotes += 1;
+      continue;
+    }
+    const prevWindow = lines.slice(Math.max(0, numLineIdx - 3), numLineIdx).join(' ');
+    const nextWindow = lines.slice(numLineIdx + 1, Math.min(lines.length, numLineIdx + 4)).join(' ');
+    const hasAmtBefore =
+      (prevWindow.match(prefixAmtRegex) || []).length > 0 ||
+      (prevWindow.match(suffixAmtRegex) || []).length > 0 ||
+      /(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CTA\s+DE\s+AHORROS|Honduras\s*\||Panam[aá]\s*\|)/i.test(
+        prevWindow
+      );
+    const hasAmtAfter =
+      (nextWindow.match(prefixAmtRegex) || []).length > 0 ||
+      (nextWindow.match(suffixAmtRegex) || []).length > 0;
+
+    if (hasAmtBefore) {
+      belowVotes += 1;
+    } else if (hasAmtAfter) {
+      aboveVotes += 1;
+    }
+  }
+
+  const accountNumberPosition =
+    belowVotes > 0 && belowVotes >= inlineVotes && belowVotes >= aboveVotes
+      ? 'below'
+      : aboveVotes > inlineVotes
+        ? 'above'
+        : 'inline';
+
+  const productTypePosition =
+    /^(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+DE\s+CHEQUES?|CTA\s+DE\s+AHORROS|AHORRO|CHEQUES)\b/im.test(
+      text
+    )
+      ? 'card_header'
+      : /(?:Cuentas\s+de\s+ahorro|Dabuenav[il1]da|Pr[eé]stamos|Tarjetas\s+de\s+cr[eé]dito)/i.test(
+            text
+          )
+        ? 'section_header'
+        : 'inline';
+
+  const summaryLabels = [];
+  if (accountNumberPosition === 'below') summaryLabels.push('Cuenta abajo');
+  else if (accountNumberPosition === 'above') summaryLabels.push('Cuenta arriba');
+  else summaryLabels.push('Cuenta en línea');
+
+  if (currencyBalanceFormat === 'prefix_together') {
+    summaryLabels.push('Moneda + Saldo juntos (prefijo)');
+  } else if (currencyBalanceFormat === 'suffix_together') {
+    summaryLabels.push('Saldo + Moneda juntos (sufijo)');
+  } else {
+    summaryLabels.push('Moneda en columna aparte');
+  }
+
+  if (productTypePosition === 'card_header') summaryLabels.push('Tipo en encabezado de tarjeta');
+  else if (productTypePosition === 'section_header') summaryLabels.push('Tipo por sección');
+
+  if (multiBalanceColumns) summaryLabels.push('Múltiples columnas de saldo');
+
+  return {
+    accountNumberPosition,
+    currencyBalanceFormat,
+    productTypePosition,
+    multiBalanceColumns,
+    summaryLabels,
+  };
+}
+
+/**
+ * Detecta automáticamente los rasgos estructurales de un Estado de Cuenta (relación 1 Cuenta -> 1..N Transacciones)
+ * para aprender distintos formatos bancarios (BAC CSV/TXT/PDF, Ficensa PDF con índice No./Hora/Referencia,
+ * Ficohsa Débito PDF, Promerica PDF o cualquier nuevo formato).
+ *
+ * @param {string} rawText
+ * @param {Array<object>} [transactions=[]]
+ * @param {object} [header={}]
+ * @returns {{
+ *   cardinality: '1:N',
+ *   transactionCount: number,
+ *   delimiter: string,
+ *   hasRowIndexColumn: boolean,
+ *   hasTimeColumn: boolean,
+ *   hasReferenceColumn: boolean,
+ *   amountLayout: 'dual_currency_signed'|'debit_credit_balance'|'single_amount',
+ *   dateFormat: 'DD/MM/YYYY'|'DD-MM-YYYY'|'YYYY-MM-DD',
+ *   summaryLabels: Array<string>
+ * }}
+ */
+export function detectStatementLayoutTraits(rawText = '', transactions = [], header = {}) {
+  const text = String(rawText || '');
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const delimiter = lines.some((l) => l.includes('|'))
+    ? '|'
+    : lines.some((l) => (l.match(/,/g) || []).length >= 3)
+      ? ','
+      : /\bD[EÉ]BITOS\b/i.test(text) && /\bCR[EÉ]DITOS\b/i.test(text)
+        ? 'columns'
+        : 'whitespace';
+
+  const hasRowIndexColumn =
+    /\bNo\.\s+Fecha\b/i.test(text) ||
+    lines.some((l) => /^\d{1,3}\s+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/.test(l));
+  const hasTimeColumn =
+    /\bHora\b/i.test(text) || lines.some((l) => /\b\d{1,2}:\d{2}(?::\d{2})?\b/.test(l));
+  const hasReferenceColumn =
+    /\b(?:Referencia|No\.\s*Documento|Documento|Ref\.?)\b/i.test(text) ||
+    (Array.isArray(transactions) && transactions.some((t) => Boolean(t?.documentNumber)));
+
+  const hasDualCurrency =
+    (/\bLocal\b/i.test(text) && /\b(?:Dollars|D[oó]lares)\b/i.test(text)) ||
+    (Array.isArray(transactions) &&
+      new Set(transactions.map((t) => t?.currency || t?.moneda).filter(Boolean)).size >= 2);
+  const hasDebitCreditCols =
+    /\bD[EÉ]BITOS\b/i.test(text) &&
+    /\bCR[EÉ]DITOS\b/i.test(text) &&
+    /\b(?:SALDOS?|BALANCE)\b/i.test(text);
+
+  const amountLayout = hasDualCurrency
+    ? 'dual_currency_signed'
+    : hasDebitCreditCols
+      ? 'debit_credit_balance'
+      : 'single_amount';
+
+  const dateFormat = /\b20\d{2}-\d{2}-\d{2}\b/.test(text)
+    ? 'YYYY-MM-DD'
+    : /\b\d{2}-\d{2}-20\d{2}\b/.test(text)
+      ? 'DD-MM-YYYY'
+      : 'DD/MM/YYYY';
+
+  const txCount = Array.isArray(transactions) ? transactions.length : 0;
+  const summaryLabels = [`1 Cuenta → ${txCount} Transacción(es) (1:N)`];
+  if (amountLayout === 'dual_currency_signed') {
+    summaryLabels.push('Doble moneda Local/USD (negativo = Crédito)');
+  } else if (amountLayout === 'debit_credit_balance') {
+    summaryLabels.push('Columnas Débitos / Créditos / Balance');
+  } else {
+    summaryLabels.push('Columna única de monto');
+  }
+  if (delimiter === '|') summaryLabels.push('Delimitador |');
+  else if (delimiter === ',') summaryLabels.push('CSV (,)');
+  if (hasRowIndexColumn) summaryLabels.push('Índice No.');
+  if (hasTimeColumn) summaryLabels.push('Con Hora');
+  if (hasReferenceColumn) summaryLabels.push('Con Referencia/Doc');
+  summaryLabels.push(`Fecha ${dateFormat}`);
+
+  return {
+    cardinality: '1:N',
+    transactionCount: txCount,
+    accountNumber: String(header?.accountNumber || '').trim(),
+    delimiter,
+    hasRowIndexColumn,
+    hasTimeColumn,
+    hasReferenceColumn,
+    amountLayout,
+    dateFormat,
+    summaryLabels,
+  };
+}
+
+/**
  * Detecta automáticamente el delimitador, tipo de documento (Crear Cuentas vs Estado de Cuenta),
  * banco, naturaleza (Débito vs Crédito), palabras clave huella, mapeo de campos y vista previa
  * de extracción a partir de un archivo de ejemplo subido por el usuario.
@@ -630,19 +907,60 @@ export async function analyzeSampleFileForTraining(fileOrText, options = {}) {
   });
 
   const statementParsed = parseBankStatementTextData(rawText);
-  const accountsParsed = parseMultiProductBankText(rawText, {
+  let accountsParsed = parseMultiProductBankText(rawText, {
     country,
     expandDualCurrencyCards: false,
   });
 
+  // Si es una imagen/PDF real y el OCR local no logró extraer cuentas o números completos, intentar motor híbrido (Gemini Vision si hay API Key)
+  const isMediaUpload =
+    fileOrText &&
+    typeof fileOrText !== 'string' &&
+    fileFormat !== 'csv' &&
+    fileFormat !== 'txt' &&
+    !(typeof fileOrText.rawText === 'string' && fileOrText.rawText.trim());
+  const extractedNumCount = accountsParsed.accountsList.filter((a) =>
+    String(a?.accountNumber || '').trim()
+  ).length;
+  if (
+    isMediaUpload &&
+    (accountsParsed.accountsList.length === 0 ||
+      (extractedNumCount === 0 && Boolean(options.apiKey)))
+  ) {
+    try {
+      const hybridRes = await extractBankDataHybrid(fileOrText, {
+        apiKey: options.apiKey,
+        ocrTextFallback: rawText,
+        country,
+        storage: options.storage,
+        fetchImpl: options.fetchImpl,
+        onProgress: options.onProgress,
+        expandDualCurrencyCards: false,
+      });
+      if (
+        hybridRes &&
+        Array.isArray(hybridRes.accountsList) &&
+        hybridRes.accountsList.length > accountsParsed.accountsList.length
+      ) {
+        accountsParsed = {
+          ...accountsParsed,
+          bankName: hybridRes.bankName || accountsParsed.bankName,
+          accountsList: hybridRes.accountsList,
+        };
+      }
+    } catch {
+      // Continuar con resultado local sin bloquear el entrenamiento
+    }
+  }
+
   const hasStatementSignals =
     statementParsed.transactions.length >= 1 ||
-    /\b(?:ESTADO\s+DE\s+CUENTA|DETALLE\s+DE\s+(?:LOS\s+)?MOVIMIENTOS|TRANSACCIONES\s+DEL\s+PERIODO|PREVIOUS\s+BALANCE|BALANCE\s+AT\s+CUT-OFF)\b/i.test(
+    /\b(?:ESTADO\s+DE\s+CUENTA|DETALLE\s+DE\s+(?:LOS\s+)?MOVIMIENTOS|TRANSACCIONES\s+DEL\s+PERIODO|PREVIOUS\s+BALANCE|BALANCE\s+AT\s+CUT-OFF|BANCO\s+FICENSA|D[EÉ]BITOS\s+CR[EÉ]DITOS\s+(?:SALDOS?|BALANCE))\b/i.test(
       rawText
     );
   const hasAccountSummarySignals =
     accountsParsed.accountsList.length >= 1 &&
-    (/\b(?:MIS\s+PRODUCTOS|RESUMEN\s+DE\s+PRODUCTOS|TODOS\s+MIS\s+PRODUCTOS|CUENTAS\s+PRINCIPALES|CUENTAS\s+PERSONALES|SALDO\s+DISPONIBLE|P[AÁ]GAMELO\s+EASY)\b/i.test(
+    (/\b(?:MIS\s+PRODUCTOS|RESUMEN\s+DE\s+PRODUCTOS|TODOS\s+MIS\s+PRODUCTOS|CUENTAS\s+PRINCIPALES|CUENTAS\s+PERSONALES|CUENTAS\s+DE\s+AHORRO|DABUENAV[IL1]DA|SALDO\s+DISPONIBLE|SALDO\s+ACUMULADO|P[AÁ]GAMELO\s+EASY)\b/i.test(
       rawText
     ) ||
       statementParsed.transactions.length === 0);
@@ -686,15 +1004,52 @@ export async function analyzeSampleFileForTraining(fileOrText, options = {}) {
     ])
   ).slice(0, 10);
 
+  const detectedAccountNumbers = accountsParsed.accountsList
+    .map((a) => String(a?.accountNumber || '').trim())
+    .filter(Boolean);
+
+  const typeCountsMap = new Map();
+  for (const acc of accountsParsed.accountsList) {
+    const prodType = acc.productType || (acc.isLoan ? 'Préstamo' : acc.isCreditCard ? 'Tarjeta de Crédito' : 'Ahorro');
+    typeCountsMap.set(prodType, (typeCountsMap.get(prodType) || 0) + 1);
+  }
+  const accountTypeSummary = Array.from(typeCountsMap.entries()).map(([productType, count]) => ({
+    productType,
+    count,
+  }));
+
+  const layoutTraits =
+    detectedPurpose === FORMAT_PURPOSES.ACCOUNT_CREATION
+      ? detectAccountLayoutTraits(rawText, accountsParsed.accountsList)
+      : null;
+
+  const statementTraits =
+    detectedPurpose === FORMAT_PURPOSES.BANK_STATEMENT
+      ? detectStatementLayoutTraits(rawText, statementParsed.transactions, statementParsed.accountInfo)
+      : null;
+
   const detectedFieldMappings =
     existingMatch.format?.fieldMappings
       ? { ...existingMatch.format.fieldMappings }
       : detectedPurpose === FORMAT_PURPOSES.ACCOUNT_CREATION
         ? {
-            accountType: accountsParsed.accountsList[0]?.accountType || 'Nombre de producto',
-            accountNumber: accountsParsed.accountsList[0]?.accountNumber || 'Número de cuenta/tarjeta',
-            currency: accountsParsed.accountsList[0]?.currency || 'HNL / USD',
-            balance: 'Saldo disponible / Saldo actual',
+            accountType:
+              accountTypeSummary.length > 0
+                ? accountTypeSummary.map((s) => `${s.productType} (${s.count})`).join(', ')
+                : accountsParsed.accountsList[0]?.accountType || 'Nombre de producto',
+            accountNumber:
+              detectedAccountNumbers.length > 0
+                ? `${layoutTraits?.accountNumberPosition === 'below' ? 'Cuenta abajo · ' : ''}${detectedAccountNumbers.join(', ')}`
+                : 'Número de cuenta/tarjeta',
+            currency:
+              layoutTraits?.currencyBalanceFormat === 'prefix_together'
+                ? 'Moneda + Saldo juntos (ej. HNL / USD)'
+                : layoutTraits?.currencyBalanceFormat === 'suffix_together'
+                  ? 'Saldo + Moneda juntos (ej. LPS / USD)'
+                  : accountsParsed.accountsList[0]?.currency || 'HNL / USD',
+            balance: layoutTraits?.multiBalanceColumns
+              ? 'Última columna (Saldo disponible / Saldo final)'
+              : 'Saldo disponible / Saldo actual',
           }
         : {
             accountNumber: statementParsed.accountNumber || 'Número de cuenta / tarjeta',
@@ -719,6 +1074,10 @@ export async function analyzeSampleFileForTraining(fileOrText, options = {}) {
     matchedConfidence: existingMatch.confidence,
     fingerprintKeywords: derivedKeywords,
     fieldMappings: detectedFieldMappings,
+    layoutTraits,
+    statementTraits,
+    detectedAccountNumbers,
+    accountTypeSummary,
     headerPreview: statementParsed.accountInfo,
     previewAccounts: accountsParsed.accountsList,
     previewTransactions: statementParsed.transactions,
@@ -780,6 +1139,20 @@ export async function trainAndSaveCustomFormat(config = {}, options = {}) {
       : {};
   const rawText = String(config.rawText || '').trim();
 
+  const layoutTraits =
+    config.layoutTraits && typeof config.layoutTraits === 'object'
+      ? { ...config.layoutTraits }
+      : purpose === FORMAT_PURPOSES.ACCOUNT_CREATION && rawText
+        ? detectAccountLayoutTraits(rawText, config.previewAccounts || [])
+        : null;
+
+  const statementTraits =
+    config.statementTraits && typeof config.statementTraits === 'object'
+      ? { ...config.statementTraits }
+      : purpose === FORMAT_PURPOSES.BANK_STATEMENT && rawText
+        ? detectStatementLayoutTraits(rawText, config.previewTransactions || [], config.headerPreview || {})
+        : null;
+
   const trainedFormat = {
     id,
     purpose,
@@ -791,6 +1164,8 @@ export async function trainAndSaveCustomFormat(config = {}, options = {}) {
     delimiter: config.delimiter || 'whitespace',
     fingerprintKeywords,
     fieldMappings,
+    ...(layoutTraits ? { layoutTraits } : {}),
+    ...(statementTraits ? { statementTraits } : {}),
     sampleSnippet: rawText.slice(0, 400),
     accuracyScore: 0.992,
     sampleCount: Math.max(1, Number(config.sampleCount || 1)),

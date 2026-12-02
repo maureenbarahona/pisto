@@ -70,6 +70,7 @@ import {
   GEMINI_VISION_FALLBACK_MODEL,
   DEFAULT_OCR_CONFIDENCE_THRESHOLD,
   BANK_PRODUCT_TYPES,
+  BANK_PRODUCT_TYPE_OPTIONS,
   sanitizeNumericAmount,
   sanitizeNumericAmountString,
   classifyBankProductType,
@@ -124,6 +125,7 @@ export {
   GEMINI_VISION_FALLBACK_MODEL,
   DEFAULT_OCR_CONFIDENCE_THRESHOLD,
   BANK_PRODUCT_TYPES,
+  BANK_PRODUCT_TYPE_OPTIONS,
   sanitizeNumericAmount,
   sanitizeNumericAmountString,
   classifyBankProductType,
@@ -356,8 +358,19 @@ export const EXTRACTED_ACCOUNT_ITEM_JSON_SCHEMA = Object.freeze({
     },
     productType: {
       type: 'STRING',
-      enum: ['Ahorro', 'Cheques', 'Tarjeta de Crédito', 'Préstamo'],
-      description: 'Tipo de producto bancario ("Ahorro", "Cheques", "Tarjeta de Crédito", "Préstamo")',
+      enum: [
+        'Débito',
+        'Ahorro',
+        'Certificado',
+        'Ahorro Programado',
+        'Inversión',
+        'Cheques',
+        'Tarjeta de Crédito',
+        'Préstamo',
+        'Efectivo / Billetera',
+      ],
+      description:
+        'Tipo de producto bancario ("Débito", "Ahorro", "Certificado", "Ahorro Programado", "Inversión", "Cheques", "Tarjeta de Crédito", "Préstamo", "Efectivo / Billetera")',
     },
     isLoan: {
       type: 'BOOLEAN',
@@ -545,7 +558,16 @@ export function normalizeExtractorBankName(rawBank, contextHint = '') {
     return 'Banpaís (Banco del País)';
   }
   if (combined.includes('occidente')) return 'Banco de Occidente';
-  if (combined.includes('davivienda')) return 'Davivienda';
+  if (
+    combined.includes('davivienda') ||
+    /daviv[il1]end|oaviviend|dabuenav[il1]da|dabuenav|t\/capitalizaci/i.test(combined) ||
+    (/alias\s+favorito/i.test(combined) &&
+      /saldo\s+disponible|saldo\s+acumulado|pr[oó]ximo\s+pago|s\/libreta|n[°ºo.]?\s*pr[eé]stamo/i.test(
+        combined
+      ))
+  ) {
+    return 'Davivienda';
+  }
   if (combined.includes('promerica')) {
     return /banco\s+promerica/i.test(`${raw} ${hint}`) ? 'Banco Promerica' : 'Promerica';
   }
@@ -1020,22 +1042,47 @@ export function inferAccountsFromUnstructuredText(rawText, defaultBankName = '')
 export function parseBatchAccountsFromTextFallback(rawText, options = {}) {
   const cleanedText = cleanMobileUiText(String(rawText || ''));
 
-  // 0. Intentar primero el motor local de plantillas (`bank_templates_local` / `templateLearner.js`)
+  // 0. Ejecutar el parser multiproducto para capturar resúmenes por sección (Davivienda, Ficohsa, Promerica, etc.)
+  const preMultiParsed = parseMultiProductBankText(cleanedText, {
+    expandDualCurrencyCards: false,
+  });
+
+  // 1. Intentar el motor local de plantillas (`bank_templates_local` / `templateLearner.js`)
   const matchedTemplate = matchBankTemplateFromText(cleanedText, options.templates);
   if (matchedTemplate) {
     const templateResult = applyTemplateExtractionRules(cleanedText, matchedTemplate);
     if (templateResult.matched && templateResult.accountsList.length > 0) {
-      const normalizedFromTemplate = templateResult.accountsList.map((item, idx) =>
-        normalizeExtractedAccountItem(item, idx, templateResult.bankName)
+      const chosenList =
+        preMultiParsed.accountsList.length > templateResult.accountsList.length
+          ? preMultiParsed.accountsList
+          : templateResult.accountsList;
+      const chosenBank =
+        preMultiParsed.accountsList.length > templateResult.accountsList.length
+          ? preMultiParsed.bankName
+          : templateResult.bankName;
+      const normalizedFromTemplate = chosenList.map((item, idx) =>
+        normalizeExtractedAccountItem(item, idx, chosenBank)
       );
       return {
-        bankName: normalizedFromTemplate[0]?.bankName || templateResult.bankName,
+        bankName: normalizedFromTemplate[0]?.bankName || chosenBank,
         accountsList: normalizedFromTemplate,
         accounts: normalizedFromTemplate,
         accountsArray: normalizedFromTemplate,
         matchedTemplateId: matchedTemplate.bankId,
       };
     }
+  }
+
+  if (preMultiParsed.accountsList.length >= 2) {
+    const normalizedPreMulti = preMultiParsed.accountsList.map((item, idx) =>
+      normalizeExtractedAccountItem(item, idx, preMultiParsed.bankName)
+    );
+    return {
+      bankName: normalizedPreMulti[0]?.bankName || preMultiParsed.bankName,
+      accountsList: normalizedPreMulti,
+      accounts: normalizedPreMulti,
+      accountsArray: normalizedPreMulti,
+    };
   }
 
   const lines = cleanedText
@@ -1543,6 +1590,80 @@ export function formatBatchAccountsToastMessage(createdCount = 0, skippedDuplica
 }
 
 /**
+ * Normaliza un número de cuenta o tarjeta a solo dígitos para comparaciones de unicidad.
+ * @param {string} accountNumber
+ * @returns {string}
+ */
+export function normalizeAccountNumberKey(accountNumber = '') {
+  return String(accountNumber || '').replace(/\D/g, '').trim();
+}
+
+/**
+ * Determina si dos cuentas representan la misma cuenta bancaria/tarjeta (unicidad estricta):
+ * - Coincidencia exacta de dígitos (`726935871` === `726935871`).
+ * - Coincidencia por sufijo cuando uno trae prefijo de sucursal o ceros (`001235000000010733` vs `00123510733`).
+ * - Coincidencia por últimos 4 dígitos en tarjetas enmascaradas del mismo banco (`3777-43**-****-3244` vs `3244`).
+ * - Si ninguna tiene número, coincidencia por banco + nombre/tipo + moneda.
+ *
+ * @param {object} accA
+ * @param {object} accB
+ * @returns {boolean}
+ */
+export function isSameUniqueAccount(accA = {}, accB = {}) {
+  if (!accA || !accB) return false;
+  const digitsA = normalizeAccountNumberKey(accA.accountNumber);
+  const digitsB = normalizeAccountNumberKey(accB.accountNumber);
+  const bankA = String(accA.bankName || accA.institution || '').toLowerCase().trim();
+  const bankB = String(accB.bankName || accB.institution || '').toLowerCase().trim();
+  const sameBank =
+    !bankA || !bankB || bankA === bankB || bankA.includes(bankB) || bankB.includes(bankA);
+
+  if (digitsA.length >= 4 && digitsB.length >= 4) {
+    if (digitsA === digitsB) return true;
+    const trimmedA = digitsA.replace(/^0+/, '');
+    const trimmedB = digitsB.replace(/^0+/, '');
+    if (trimmedA && trimmedB && trimmedA === trimmedB) return true;
+    if (digitsA.length >= 6 && digitsB.length >= 6) {
+      if (digitsA.endsWith(digitsB) || digitsB.endsWith(digitsA)) return true;
+      // Colapsar ceros de relleno intermedios tras prefijo de sucursal (ej. "001235000000010733" vs "00123510733")
+      const compactA = digitsA.replace(/^(\d{3,6})0+(\d{4,})$/, '$1$2');
+      const compactB = digitsB.replace(/^(\d{3,6})0+(\d{4,})$/, '$1$2');
+      if (compactA === compactB) return true;
+      const tail5A = digitsA.slice(-5);
+      const tail5B = digitsB.slice(-5);
+      if (sameBank && tail5A === tail5B && digitsA.slice(0, 3) === digitsB.slice(0, 3)) {
+        return true;
+      }
+    }
+    if ((digitsA.length === 4 || digitsB.length === 4) && sameBank) {
+      if (digitsA.slice(-4) === digitsB.slice(-4)) return true;
+    }
+    return false;
+  }
+
+  if (!digitsA && !digitsB) {
+    const labelA = String(accA.accountType || accA.name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const labelB = String(accB.accountType || accB.name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const curA = String(accA.currency || 'HNL').toUpperCase();
+    const curB = String(accB.currency || 'HNL').toUpperCase();
+    return Boolean(labelA && labelB && labelA === labelB && curA === curB && sameBank);
+  }
+
+  return false;
+}
+
+/**
+ * Busca una cuenta existente en una lista de cuentas que coincida con la cuenta candidata.
+ * @param {object} candidate
+ * @param {Array<object>} existingAccounts
+ * @returns {object|null}
+ */
+export function findExistingDuplicateAccount(candidate = {}, existingAccounts = []) {
+  if (!candidate || !Array.isArray(existingAccounts)) return null;
+  return existingAccounts.find((acc) => acc && isSameUniqueAccount(candidate, acc)) || null;
+}
+
+/**
  * Consulta la colección `accounts` en Firestore (y en memoria `state.accounts`) para el `workspaceId`
  * actual y devuelve un `Set` de números de cuenta normalizados ya existentes.
  *
@@ -1665,7 +1786,15 @@ export async function saveBatchAccountsToFirestore(
     state,
   });
   const initialExistingNumbers = new Set(existingNumbers);
+  const existingAccountsPool = Array.isArray(state?.accounts)
+    ? state.accounts.filter((a) => {
+        if (!a || typeof a !== 'object') return false;
+        const accWs = String(a.workspaceId || 'ws_default').trim();
+        return workspaceId === 'ws_default' || accWs === workspaceId || accWs === 'ws_default';
+      })
+    : [];
   const batchSeenNumberCurrency = new Set();
+  const batchAcceptedAccounts = [];
 
   const createdAccounts = [];
   const skippedAccounts = [];
@@ -1674,13 +1803,52 @@ export async function saveBatchAccountsToFirestore(
   for (let i = 0; i < candidateItems.length; i += 1) {
     const item = candidateItems[i];
     const cleanNum = String(item.accountNumber || '').replace(/[\s-]/g, '').trim();
+    const cleanDigits = normalizeAccountNumberKey(cleanNum);
     const itemCurrency = item.currency === 'USD' ? 'USD' : 'HNL';
-    const numCurrencyKey = `${cleanNum}::${itemCurrency}`;
+    const numCurrencyKey = `${cleanDigits || cleanNum}::${itemCurrency}`;
 
-    if (
-      cleanNum &&
-      (initialExistingNumbers.has(cleanNum) || batchSeenNumberCurrency.has(numCurrencyKey))
-    ) {
+    const itemBankName = item.bankName || bankName || 'BAC Credomatic';
+    const rawLabel = String(item.accountType || '').trim();
+    const rawProductType = String(item.productType || '').trim();
+    const validProductTypes = Object.values(BANK_PRODUCT_TYPES);
+    const classified = classifyBankProductType(`${rawProductType} ${rawLabel}`, item.accountNumber);
+
+    const isLoan = Boolean(
+      item.isLoan ||
+        rawProductType === BANK_PRODUCT_TYPES.LOAN ||
+        classified.isLoan
+    );
+    const isCard =
+      !isLoan &&
+      Boolean(
+        rawProductType === BANK_PRODUCT_TYPES.CREDIT_CARD ||
+          item.isCreditCard ||
+          inferIsCreditCard(item)
+      );
+
+    const candidateObj = {
+      bankName: itemBankName,
+      institution: itemBankName,
+      accountType: rawLabel,
+      accountNumber: cleanNum,
+      currency: itemCurrency,
+      isCreditCard: isCard,
+    };
+
+    const existsInInitialSet =
+      Boolean(cleanNum && initialExistingNumbers.has(cleanNum)) ||
+      Boolean(cleanDigits && initialExistingNumbers.has(cleanDigits)) ||
+      Boolean(findExistingDuplicateAccount(candidateObj, existingAccountsPool));
+
+    // Dentro del mismo lote: cuenta única estricta (solo permite 2 monedas distintas en una misma Tarjeta de Crédito si el usuario las seleccionó explícitamente)
+    const existsInCurrentBatch = isCard
+      ? Boolean(cleanNum && batchSeenNumberCurrency.has(numCurrencyKey))
+      : Boolean(
+          (cleanNum && batchSeenNumberCurrency.has(numCurrencyKey)) ||
+            findExistingDuplicateAccount(candidateObj, batchAcceptedAccounts)
+        );
+
+    if (existsInInitialSet || existsInCurrentBatch) {
       skippedAccounts.push({
         ...item,
         reason: 'duplicate_account_number',
@@ -1690,22 +1858,34 @@ export async function saveBatchAccountsToFirestore(
 
     if (cleanNum) {
       existingNumbers.add(cleanNum);
+      if (cleanDigits) existingNumbers.add(cleanDigits);
       batchSeenNumberCurrency.add(numCurrencyKey);
     }
+    batchAcceptedAccounts.push(candidateObj);
+    const productType = isLoan
+      ? BANK_PRODUCT_TYPES.LOAN
+      : isCard
+        ? BANK_PRODUCT_TYPES.CREDIT_CARD
+        : validProductTypes.includes(rawProductType)
+          ? rawProductType
+          : classified.productType;
 
-    const itemBankName = item.bankName || bankName || 'BAC Credomatic';
-    const isLoan = Boolean(
-      item.isLoan ||
-        item.productType === 'Préstamo' ||
-        /pr[eé]stamo|financiamiento|hipoteca/i.test(String(item.accountType || ''))
-    );
-    const isCard = !isLoan && Boolean(item.isCreditCard || inferIsCreditCard(item));
+    const isScheduledOrInvestment =
+      productType === BANK_PRODUCT_TYPES.CERTIFICATE ||
+      productType === BANK_PRODUCT_TYPES.SCHEDULED_SAVINGS ||
+      productType === BANK_PRODUCT_TYPES.INVESTMENT;
+    const isCash = productType === BANK_PRODUCT_TYPES.CASH;
+
     const internalType = isLoan
       ? ACCOUNT_TYPES.DEBT
       : isCard
         ? ACCOUNT_TYPES.CARD
-        : ACCOUNT_TYPES.BANK;
-    const rawLabel = String(item.accountType || '').trim();
+        : isScheduledOrInvestment
+          ? ACCOUNT_TYPES.SAVINGS
+          : isCash
+            ? ACCOUNT_TYPES.CASH
+            : ACCOUNT_TYPES.BANK;
+
     const displayName =
       rawLabel.toLowerCase().includes(itemBankName.toLowerCase()) ||
       /^HN\s*-/i.test(rawLabel) ||
@@ -1714,13 +1894,24 @@ export async function saveBatchAccountsToFirestore(
         : `${itemBankName} - ${rawLabel}`.slice(0, 48);
 
     const sanitizedBalance = cleanAmount(item.currentBalance);
-    const productType = isLoan
-      ? BANK_PRODUCT_TYPES.LOAN
+    const accColor = isLoan
+      ? '#f59e0b'
       : isCard
-        ? BANK_PRODUCT_TYPES.CREDIT_CARD
-        : /cheque|corriente|negocio/i.test(rawLabel)
-          ? BANK_PRODUCT_TYPES.CHECKING
-          : BANK_PRODUCT_TYPES.SAVINGS;
+        ? '#8b5cf6'
+        : isScheduledOrInvestment
+          ? '#06b6d4'
+          : isCash
+            ? '#22c55e'
+            : '#10b981';
+    const accIcon = isLoan
+      ? 'debt'
+      : isCard
+        ? 'card'
+        : isScheduledOrInvestment
+          ? 'piggy'
+          : isCash
+            ? 'cash'
+            : 'bank';
 
     const accountEntity = {
       ...createAccount({
@@ -1733,8 +1924,8 @@ export async function saveBatchAccountsToFirestore(
         initialBalance: sanitizedBalance,
         targetAmount: 0,
         includeInTotal: true,
-        color: isLoan ? '#f59e0b' : isCard ? '#8b5cf6' : '#10b981',
-        icon: isLoan ? 'debt' : isCard ? 'card' : 'bank',
+        color: accColor,
+        icon: accIcon,
         isArchived: false,
         status: 'active',
         workspaceId,
@@ -1744,7 +1935,7 @@ export async function saveBatchAccountsToFirestore(
       }),
       bankName: itemBankName,
       accountType:
-        rawLabel || (isLoan ? 'Préstamo' : isCard ? 'Tarjeta de Crédito' : 'Cuenta Bancaria'),
+        rawLabel || (isLoan ? 'Préstamo' : isCard ? 'Tarjeta de Crédito' : productType || 'Cuenta Bancaria'),
       productType,
       currentBalance: sanitizedBalance,
       isCreditCard: isCard,
@@ -1921,6 +2112,15 @@ export async function persistImportedAccountAndTransactions(
     (context.existingAccountId
       ? (state?.accounts || []).find((a) => a.id === context.existingAccountId)
       : null) ||
+    findExistingDuplicateAccount(
+      {
+        bankName: validated.bankName,
+        accountType: validated.accountType,
+        accountNumber: validated.accountNumber,
+        currency: validated.currency,
+      },
+      state?.accounts || []
+    ) ||
     (normAccNum
       ? (state?.accounts || []).find(
           (a) => String(a.accountNumber || '').replace(/[\s-]/g, '') === normAccNum
@@ -1957,12 +2157,48 @@ export async function persistImportedAccountAndTransactions(
 
   const overwrittenTransactions = [];
   const newlyCreatedTransactions = [];
+  const existingLedgerTxs = Array.isArray(state?.transactions) ? state.transactions : [];
+  const existingTxFingerprints = new Set(
+    existingLedgerTxs
+      .filter((t) => !t?.accountId || t.accountId === accountEntity.id)
+      .map((t) => {
+        const d = String(t?.date || '').slice(0, 10);
+        const c = String(t?.note || t?.concept || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const cents = Math.round(Math.abs(cleanAmount(t?.amount ?? 0)) * 100);
+        return `${d}|${t?.type || 'expense'}|${cents}|${c}`;
+      })
+  );
 
-  const persistedTransactions = selectedTxs.map((detTx) => {
+  const persistedTransactions = [];
+  for (const detTx of selectedTxs) {
     const existingDupId =
       detTx.duplicateAction === 'overwrite' && detTx.duplicateTxId
         ? String(detTx.duplicateTxId)
         : undefined;
+    if (!existingDupId && detTx.duplicateAction !== 'create_new') {
+      const txType = detTx.type === 'income' ? TRANSACTION_TYPES.INCOME : TRANSACTION_TYPES.EXPENSE;
+      const fpConcept = String(detTx.concept || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const fpCents = Math.round(Math.abs(cleanAmount(detTx.amount)) * 100);
+      const fp = `${String(detTx.date || '').slice(0, 10)}|${txType}|${fpCents}|${fpConcept}`;
+      if (existingTxFingerprints.has(fp)) {
+        skippedTransactions.push(detTx);
+        continue;
+      }
+      existingTxFingerprints.add(fp);
+    }
+
     const txDoc = prepareTransactionForWorkspace(
       {
         id: existingDupId,
@@ -1986,8 +2222,8 @@ export async function persistImportedAccountAndTransactions(
     } else {
       newlyCreatedTransactions.push(txDoc);
     }
-    return txDoc;
-  });
+    persistedTransactions.push(txDoc);
+  }
 
   let batchCommitted = false;
   const { firestoreDb, firestoreModule, storage } = context;

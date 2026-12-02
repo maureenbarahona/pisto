@@ -120,6 +120,39 @@ export const Money = Object.freeze({
   },
 
   /**
+   * Formats a numeric amount strictly with 2 decimal digits separated by a dot (`.`),
+   * always appending `.00` for integers (e.g. `756` -> `"756.00"`, `1255.7` -> `"1255.70"`, `"345,37"` -> `"345.37"`).
+   * @param {number|string} amount
+   * @returns {string}
+   */
+  formatDecimal(amount) {
+    if (amount === null || amount === undefined || amount === '') return '0.00';
+    let parsed;
+    if (typeof amount === 'number') {
+      parsed = amount;
+    } else {
+      const cleaned = String(amount).trim().replace(/[^0-9.,-]/g, '');
+      if (!cleaned) return '0.00';
+      const hasDot = cleaned.includes('.');
+      const hasComma = cleaned.includes(',');
+      let normalized = cleaned;
+      if (hasComma && hasDot) {
+        normalized =
+          cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')
+            ? cleaned.replace(/\./g, '').replace(',', '.')
+            : cleaned.replace(/,/g, '');
+      } else if (hasComma) {
+        normalized = /,\d{1,2}$/.test(cleaned)
+          ? cleaned.replace(',', '.')
+          : cleaned.replace(/,/g, '');
+      }
+      parsed = Number.parseFloat(normalized);
+    }
+    if (!Number.isFinite(parsed)) return '0.00';
+    return (Math.round(parsed * 100) / 100).toFixed(2);
+  },
+
+  /**
    * Formats a number as a localized currency string.
    * @param {number} amount
    * @param {string} [currencyCode='USD']

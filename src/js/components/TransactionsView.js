@@ -46,7 +46,7 @@ export function renderSmartScanBannerMarkup() {
       <input
         type="file"
         id="${SMART_SCAN_FILE_INPUT_ID}"
-        accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
+        accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.tsv,.xls,.xlsx,.txt,text/csv,text/tab-separated-values,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain"
         class="sr-only"
       />
       <button

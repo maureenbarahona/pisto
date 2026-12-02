@@ -371,13 +371,13 @@ export function detectStatementAccountNature(rawText = '') {
       text
     );
   const hasSavingsOrChecking =
-    /\b(?:CUENTA\s+DE\s+AHORROS?|CUENTA\s+CORRIENTE|CUENTA\s+DE\s+CHEQUES|CUENTA\s+MONETARIA|CUENTA\s+BANCARIA)\b/i.test(
+    /\b(?:CUENTA\s+DE\s+AHORROS?|CTA\.?\s*AHORRO|TIPO\s+DE\s+CUENTA\s*:\s*AHORROS?|CUENTA\s+CORRIENTE|CUENTA\s+DE\s+CHEQUES|CUENTA\s+MONETARIA|CUENTA\s+BANCARIA)\b/i.test(
       text
     );
   const hasDebitCreditLedgerColumns =
     /\bD[EÉ]BITOS\b/i.test(text) &&
     /\bCR[EÉ]DITOS\b/i.test(text) &&
-    /\bSALDOS?\b/i.test(text);
+    /\b(?:SALDOS?|BALANCE)\b/i.test(text);
   const hasDebitSummaryStructure =
     /\bSALDO\s+INICIAL\b/i.test(text) &&
     (/\bD[EÉ]BITOS\b/i.test(text) || /\bCR[EÉ]DITOS\b/i.test(text));
@@ -419,7 +419,7 @@ export function detectStatementAccountNature(rawText = '') {
   let accountTypeLabel = 'Cuenta de Débito';
   if (/\b(?:CHEQUES|CUENTA\s+CORRIENTE)\b/i.test(text)) {
     accountTypeLabel = 'Cuenta de Cheques (Débito)';
-  } else if (/\bCUENTA\s+DE\s+AHORROS?\b/i.test(text)) {
+  } else if (/\b(?:CUENTA\s+DE\s+AHORROS?|CTA\.?\s*AHORRO|TIPO\s+DE\s+CUENTA\s*:\s*AHORROS?)\b/i.test(text)) {
     accountTypeLabel = 'Cuenta de Ahorro (Débito)';
   } else if (hasExplicitDebitAccount || hasDebitCreditLedgerColumns || hasDebitSummaryStructure) {
     accountTypeLabel = 'Cuenta de Débito';
@@ -587,6 +587,8 @@ export function parseStatementHeaderAccountData(rawText = '') {
     /\b(?:TRANF|TRNSF)\s+GFF\b/i.test(text)
   ) {
     bankName = 'Banco Ficohsa';
+  } else if (/\b(?:BANCO\s+FICENSA|FICENSA)\b/i.test(text)) {
+    bankName = 'Banco Ficensa';
   } else if (/\b(?:BANPA[IÍ]S|BANPAIS)\b/i.test(text)) {
     bankName = 'Banpaís';
   } else if (/\b(?:BANCO\s+DE\s+OCCIDENTE|OCCIDENTE)\b/i.test(text)) {
@@ -616,8 +618,13 @@ export function parseStatementHeaderAccountData(rawText = '') {
   const promericaCardMatch = text.match(
     /\b(MI\s+TARJETA\s+PLATINUM\s+VISA\s+GAS\s*\/\s*EDU)\b/i
   );
+  const slashAccountNameMatch = text.match(
+    /(?:Cuenta|N[úu]mero\s+de\s+Cuenta)\s*[:#-]?\s*\d[\d \t-]{3,22}\d[ \t]*\/[ \t]*([A-ZÁÉÍÓÚÑ0-9. \t-]{4,48})/i
+  );
   if (promericaCardMatch?.[1]) {
     accountName = promericaCardMatch[1].replace(/\s+/g, ' ').replace(/\s*\/\s*/g, '/').toUpperCase();
+  } else if (slashAccountNameMatch?.[1]) {
+    accountName = slashAccountNameMatch[1].replace(/\s+/g, ' ').trim();
   } else {
     const genericCardOrAccMatch = text.match(
       /\b((?:MI\s+)?TARJETA\s+(?!DE\s+CR[EÉ]DITO\b)[A-Z0-9\s/-]{4,45}|CUENTA\s+DE\s+(?:D[EÉ]BITO|AHORROS?|CHEQUES|CORRIENTE)[A-Z0-9\s-]*)/i
@@ -666,9 +673,13 @@ export function parseStatementHeaderAccountData(rawText = '') {
   );
   const issueDate = issueDateMatch?.[1] ? normalizeBankStatementDate(issueDateMatch[1], '') : '';
 
-  const periodMatch = text.match(
-    /PER[IÍ]ODO\s*[:.-]?\s*(?:DEL\s+)?(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})\s+(?:AL|A|HASTA)\s+(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})/i
-  );
+  const periodMatch =
+    text.match(
+      /PER[IÍ]ODO\s*(?:DESDE)?\s*[:.-]?\s*(?:DEL\s+)?(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})\s+(?:AL|A|HASTA)\s*[:.-]?\s*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|20\d{2}[-/]\d{2}[-/]\d{2})/i
+    ) ||
+    text.match(
+      /PER[IÍ]ODO\s+DESDE\s*[:.-]?\s*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})[\s\S]{0,60}?(\d{1,2}[-/]\d{1,2}[-/]\d{4})/i
+    );
   const periodStart = periodMatch?.[1] ? normalizeBankStatementDate(periodMatch[1], '') : '';
   const periodEnd = periodMatch?.[2] ? normalizeBankStatementDate(periodMatch[2], '') : '';
 
@@ -726,7 +737,13 @@ export function parseStatementHeaderAccountData(rawText = '') {
     );
   }
 
-  // Reconciliación contable de respaldo si OCR separó Saldo Inicial:
+  const totalesDebitCreditMatch = text.match(
+    /\bTOTALES\s*:\s*(?:L\.?|LPS|HNL|USD|\$)?\s*(\d+(?:,\d{3})*\.\d{2})\s+(?:L\.?|LPS|HNL|USD|\$)?\s*(\d+(?:,\d{3})*\.\d{2})/i
+  );
+  if (totalDebits === 0 && totalCredits === 0 && totalesDebitCreditMatch) {
+    totalDebits = cleanAmount(totalesDebitCreditMatch[1]);
+    totalCredits = cleanAmount(totalesDebitCreditMatch[2]);
+  }
   // Saldo Inicial = Saldo Actual - Créditos + Débitos
   if (initialBalance <= 0 && currentBalance > 0 && (totalCredits > 0 || totalDebits > 0)) {
     const derivedCents =
@@ -1035,7 +1052,7 @@ export function parseStatementTransactions(rawText = '', defaultCurrency = 'HNL'
     (line) =>
       /\bD[EÉ]BITOS\b/i.test(line) &&
       /\bCR[EÉ]DITOS\b/i.test(line) &&
-      /\bSALDOS?\b/i.test(line)
+      /\b(?:SALDOS?|BALANCE)\b/i.test(line)
   );
 
   // Paso 0: Verificar si el documento viene en formato de columnas agrupadas (OCR/PDF vertical)
@@ -1051,12 +1068,13 @@ export function parseStatementTransactions(rawText = '', defaultCurrency = 'HNL'
   }
 
   const ignoreHeaderRegex =
-    /\b(?:FECHA\s+DE\s+CORTE|FECHA\s+(?:L[IÍ]MITE\s+)?DE\s+PAGO|FECHA\s+DE\s+EMISI[OÓ]N|SALDO\s+ANTERIOR|SALDO\s+INICIAL|SALDO\s+ACTUAL|SALDO\s+TOTAL|L[IÍ]MITE\s+DE\s+CR[EÉ]DITO|PAGO\s+M[IÍ]NIMO|PAGO\s+DE\s+CONTADO|CR[EÉ]DITO\s+DISPONIBLE|RESUMEN\s+DE\s+CUENTA|PER[IÍ]ODO\s*:)\b/i;
+    /\b(?:FECHA\s+DE\s+CORTE|FECHA\s+(?:L[IÍ]MITE\s+)?DE\s+PAGO|FECHA\s+DE\s+EMISI[OÓ]N|SALDO\s+ANTERIOR|SALDO\s+INICIAL|SALDO\s+ACTUAL|SALDO\s+TOTAL|L[IÍ]MITE\s+DE\s+CR[EÉ]DITO|PAGO\s+M[IÍ]NIMO|PAGO\s+DE\s+CONTADO|CR[EÉ]DITO\s+DISPONIBLE|RESUMEN\s+DE\s+CUENTA|PER[IÍ]ODO\s*(?:DESDE)?\s*:|^TOTALES\s*:)\b/i;
 
-  // Soporta fecha, segunda fecha opcional, hora opcional, No. Documento (4-14 dígitos),
-  // concepto con símbolos (+, %, &, (, )), y hasta 3 columnas numéricas (Débito, Crédito, Saldo)
+  // Soporta índice opcional `No.` (ej. Banco Ficensa: `1 31/12/2025 16:42:04 0 INTERESES 0.00 0.54 3,111.51`),
+  // fecha, segunda fecha opcional, hora opcional (`HH:MM` o `HH:MM:SS`), Referencia/No. Documento (`0` o 4-14 dígitos),
+  // concepto con símbolos (+, %, &, :, (, )), y hasta 3 columnas numéricas (Débito, Crédito, Saldo/Balance)
   const singleLineTxRegex =
-    /^(20\d{2}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/](?:[A-Za-z]{3,9}|\d{1,2})[-/]\d{2,4})(?:\s+(?:\d{1,2}[-/](?:[A-Za-z]{3,9}|\d{1,2})[-/]\d{2,4}))?(?:\s+(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?))?(?:\s+(?:REF\.?|AUT\.?|DOC\.?)?\s*#?(\d{4,14}))?\s+([A-Za-zÁÉÍÓÚÑáéíóúñ0-9][A-Za-zÁÉÍÓÚÑáéíóúñ0-9\s.,/*#_+&%()-]{2,85}?)\s+(?:L\.?|LPS|HNL|USD|\$)?\s*([+-]?\d+(?:,\d{3})*\.\d{2})(?:\s+(?:L\.?|LPS|HNL|USD|\$)?\s*([+-]?\d+(?:,\d{3})*\.\d{2}))?(?:\s+(?:L\.?|LPS|HNL|USD|\$)?\s*([+-]?\d+(?:,\d{3})*\.\d{2}))?(?:\s*(CR|DB|DR|CR[EÉ]DITO|D[EÉ]BITO|\+|-))?$/i;
+    /^(?:\d{1,4}\s+)?(20\d{2}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/](?:[A-Za-z]{3,9}|\d{1,2})[-/]\d{2,4})(?:\s+(?:\d{1,2}[-/](?:[A-Za-z]{3,9}|\d{1,2})[-/]\d{2,4}))?(?:\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?))?(?:\s+(?:REF\.?|AUT\.?|DOC\.?)?\s*#?(\d{1,14}))?\s+([A-Za-zÁÉÍÓÚÑáéíóúñ][A-Za-zÁÉÍÓÚÑáéíóúñ0-9\s.,/*#_+&%():-]{1,85}?)\s+(?:L\.?|LPS|HNL|USD|\$)?\s*([+-]?\d+(?:,\d{3})*\.\d{2})(?:\s+(?:L\.?|LPS|HNL|USD|\$)?\s*([+-]?\d+(?:,\d{3})*\.\d{2}))?(?:\s+(?:L\.?|LPS|HNL|USD|\$)?\s*([+-]?\d+(?:,\d{3})*\.\d{2}))?(?:\s*(CR|DB|DR|CR[EÉ]DITO|D[EÉ]BITO|\+|-))?$/i;
 
   const lookupColumnHint = (lineText = '') => {
     const hints = options?.columnHints;
@@ -1203,6 +1221,51 @@ export function parseStatementTransactions(rawText = '', defaultCurrency = 'HNL'
       moneda: txCurrency,
     });
   };
+
+  // Soporte para archivos delimitados por tabulación (\t) o punto y coma (;) exportados desde Excel/TSV/CSV
+  const isTabOrSemiDelimited =
+    !hasDebitCreditSaldosHeader &&
+    lines.filter((l) => (l.includes('\t') || (l.match(/;/g) || []).length >= 2) && /\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|20\d{2}-\d{2}-\d{2}/.test(l)).length >= 1;
+  if (isTabOrSemiDelimited) {
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || ignoreHeaderRegex.test(trimmed)) continue;
+      const sep = trimmed.includes('\t') ? '\t' : trimmed.includes(';') ? ';' : '';
+      if (!sep) continue;
+      const cols = trimmed.split(sep).map((c) => c.trim());
+      const dateColIdx = cols.findIndex((c) =>
+        /^(?:20\d{2}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})$/.test(c)
+      );
+      if (dateColIdx === -1) continue;
+      const rawDate = cols[dateColIdx];
+      const numericCols = [];
+      const textCols = [];
+      for (let cIdx = 0; cIdx < cols.length; cIdx += 1) {
+        if (cIdx === dateColIdx || !cols[cIdx]) continue;
+        if (/^(?:L\.?|LPS|HNL|USD|\$)?\s*[+-]?\d{1,3}(?:,\d{3})*\.\d{2}$|^(?:L\.?|LPS|HNL|USD|\$)?\s*[+-]?\d+\.\d{2}$/i.test(cols[cIdx])) {
+          numericCols.push(cols[cIdx]);
+        } else if (!/^\d{1,4}$/.test(cols[cIdx])) {
+          textCols.push(cols[cIdx]);
+        }
+      }
+      if (numericCols.length === 0 || textCols.length === 0) continue;
+      const conceptCol = textCols.find((t) => /[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/.test(t)) || textCols[0];
+      const docCol = textCols.find((t) => /^\d{4,14}$/.test(t)) || '';
+      pushTransaction({
+        rawDate,
+        time: '12:00 AM',
+        documentNumber: docCol,
+        concept: conceptCol,
+        firstAmt: numericCols[0] || '',
+        secondAmt: numericCols[1] || '',
+        thirdAmt: numericCols[2] || '',
+        lineText: trimmed,
+      });
+    }
+    if (transactions.length > 0) {
+      return transactions;
+    }
+  }
 
   // Paso 1: Evaluar líneas individuales y ventanas de 2-3 líneas adyacentes (por si PDF.js separó columnas)
   const dateOnlyStartRegex =
@@ -1356,6 +1419,44 @@ export function parseBankStatementTextData(rawText = '', options = {}) {
     accountNature: header.accountNature,
   });
 
+  const lastTxBalance =
+    transactions.length > 0 && typeof transactions[transactions.length - 1]?.balance === 'number'
+      ? transactions[transactions.length - 1].balance
+      : 0;
+  const resolvedCurrentBalance =
+    header.currentBalance > 0 ? header.currentBalance : lastTxBalance;
+  const resolvedTotalCredits =
+    header.totalCredits > 0
+      ? header.totalCredits
+      : Number(
+          transactions
+            .filter((t) => t.type === 'income')
+            .reduce((acc, t) => acc + t.amount, 0)
+            .toFixed(2)
+        );
+  const resolvedTotalDebits =
+    header.totalDebits > 0
+      ? header.totalDebits
+      : Number(
+          transactions
+            .filter((t) => t.type === 'expense')
+            .reduce((acc, t) => acc + t.amount, 0)
+            .toFixed(2)
+        );
+  const resolvedInitialBalance =
+    header.initialBalance > 0
+      ? header.initialBalance
+      : resolvedCurrentBalance > 0 && (resolvedTotalCredits > 0 || resolvedTotalDebits > 0)
+        ? Math.max(
+            0,
+            Math.round(
+              toIntegerCents(resolvedCurrentBalance) -
+                toIntegerCents(resolvedTotalCredits) +
+                toIntegerCents(resolvedTotalDebits)
+            ) / 100
+          )
+        : 0;
+
   return {
     bankName: header.bankName,
     accountNumber: header.accountNumber,
@@ -1378,10 +1479,10 @@ export function parseBankStatementTextData(rawText = '', options = {}) {
       issueDate: header.issueDate,
       periodStart: header.periodStart,
       periodEnd: header.periodEnd,
-      initialBalance: header.initialBalance,
-      totalCredits: header.totalCredits,
-      totalDebits: header.totalDebits,
-      currentBalance: header.currentBalance,
+      initialBalance: resolvedInitialBalance,
+      totalCredits: resolvedTotalCredits,
+      totalDebits: resolvedTotalDebits,
+      currentBalance: resolvedCurrentBalance,
       minimumPayment: header.minimumPayment,
       creditLimit: header.creditLimit,
     },

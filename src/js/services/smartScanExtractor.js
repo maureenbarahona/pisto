@@ -81,7 +81,9 @@ export const SUPPORTED_SMART_SCAN_MIMES = Object.freeze([
   'application/pdf',
   'text/csv',
   'text/plain',
+  'text/tab-separated-values',
   'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 ]);
 
 /**
@@ -478,6 +480,8 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
     defaultBudget: 0,
     keywords: [
       'transferencia recibida',
+      'recepcion transaccion ach',
+      'transaccion ach',
       'ach recibido',
       'ach recibida',
       'remesa recibida',
@@ -500,7 +504,7 @@ export const SMART_SCAN_CATEGORY_RULES = Object.freeze([
     color: '#8b5cf6',
     icon: 'trending',
     defaultBudget: 0,
-    keywords: ['intereses ganados', 'dividendos', 'rendimiento', 'inversiones', 'inversion'],
+    keywords: ['intereses ganados', 'intereses', 'dividendos', 'rendimiento', 'inversiones', 'inversion'],
   },
   {
     categoryId: 'salary',
@@ -1094,7 +1098,8 @@ export function detectBankAndAccountMetadata(rawText = '') {
     /\b(?:TRANF|TRNSF)\s+GFF\b/i.test(text)
   ) {
     bankName = 'Banco Ficohsa';
-  } else if (/\b(?:BANPA[IÍ]S|BANCO\s+DEL\s+PA[IÍ]S)\b/i.test(text)) bankName = 'Banpaís';
+  } else if (/\b(?:BANCO\s+FICENSA|FICENSA)\b/i.test(text)) bankName = 'Banco Ficensa';
+  else if (/\b(?:BANPA[IÍ]S|BANCO\s+DEL\s+PA[IÍ]S)\b/i.test(text)) bankName = 'Banpaís';
   else if (/\bPROMERICA\b/i.test(text)) bankName = 'Banco Promerica';
   else if (/\bOCCIDENTE\b/i.test(text)) bankName = 'Banco de Occidente';
   else if (/\bDAVIVIENDA\b/i.test(text)) bankName = 'Banco Davivienda';
@@ -1443,7 +1448,7 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
   const hasDebitCreditSaldosTable =
     /\bD[EÉ]BITOS\b/i.test(text) &&
     /\bCR[EÉ]DITOS\b/i.test(text) &&
-    /\bSALDOS?\b/i.test(text);
+    /\b(?:SALDOS?|BALANCE)\b/i.test(text);
 
   const categoriesCatalog = Array.isArray(state?.categories) ? state.categories : [];
 
@@ -1768,12 +1773,15 @@ export function extractStatementTransactionsFromText(rawText = '', state = {}, o
 export function classifySmartScanDocumentType(rawText = '', extractedStatementRows = null) {
   const text = String(rawText || '').toUpperCase();
 
-  // 0. Estado de Cuenta (Múltiples Movimientos)
+  // 0. Estado de Cuenta (Múltiples Movimientos / relación 1 cuenta -> 1..N transacciones)
   const statementPatterns = [
     /ESTADO\s+DE\s+CUENTA/,
-    /DETALLE\s+DE\s+(?:MOVIMIENTOS|TRANSACCIONES)/,
+    /DETALLE\s+DE\s+(?:LOS\s+)?(?:MOVIMIENTOS|TRANSACCIONES)/,
     /MOVIMIENTOS\s+DEL\s+PER[IÍ]ODO/,
+    /TRANSACCIONES\s+DEL\s+PER[IÍ]ODO/,
+    /PRO0+DUCT[\s,|]+NAME/,
     /RESUMEN\s+DE\s+ESTADO\s+DE\s+CUENTA/,
+    /D[EÉ]BITOS[\s\S]{0,40}CR[EÉ]DITOS[\s\S]{0,40}(?:SALDOS?|BALANCE)/,
     /FECHA\s+DE\s+CORTE[\s\S]{0,160}(?:SALDO\s+ANTERIOR|PAGO\s+M[IÍ]NIMO|DETALLE)/,
   ];
   const rows = Array.isArray(extractedStatementRows)
@@ -2060,6 +2068,171 @@ export async function learnStatementFormatTemplate(params = {}) {
     learnedTransactionsCount: Array.isArray(params.transactions)
       ? params.transactions.length
       : 0,
+  };
+}
+
+/**
+ * Normaliza el concepto/nota de una transacción para detección estricta de duplicados
+ * entre fuentes heterogéneas (Imagen OCR, PDF, CSV, Excel/TSV y TXT).
+ *
+ * @param {string} rawConcept
+ * @returns {string}
+ */
+export function normalizeTransactionConceptForDedup(rawConcept = '') {
+  return String(rawConcept || '')
+    .replace(/·\s*Cuenta\/Tarjeta\s*\*\d{4}/gi, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Construye una huella canónica por transacción (fecha + monto en centavos + moneda + tipo + concepto normalizado).
+ * @param {object} tx
+ * @param {string} [fallbackAccountId='']
+ * @returns {string}
+ */
+export function buildTransactionDedupKey(tx = {}, fallbackAccountId = '') {
+  const accId = String(tx.accountId || fallbackAccountId || '').trim();
+  const date = normalizeSmartScanDate(tx.fecha || tx.date || '');
+  const amountCents = Math.round(Math.abs(sanitizeSmartScanAmount(tx.monto ?? tx.amount ?? 0)) * 100);
+  const currency = (tx.moneda || tx.currency) === 'USD' ? 'USD' : 'HNL';
+  const type =
+    (tx.tipo || tx.type) === TRANSACTION_TYPES.INCOME || (tx.tipo || tx.type) === 'income'
+      ? 'income'
+      : 'expense';
+  const concept = normalizeTransactionConceptForDedup(tx.comercio || tx.concept || tx.note || '');
+  return `${accId}|${date}|${type}|${currency}|${amountCents}|${concept}`;
+}
+
+/**
+ * Filtra un lote de transacciones candidatas (procedentes de Imagen, PDF, CSV, Excel o TXT)
+ * contra el historial existente (`existingTransactions`) y contra duplicados exactos dentro del mismo lote.
+ *
+ * Soporta conteo de ocurrencias para permitir 2 cargos legítimos idénticos en un mismo estado de cuenta nuevo,
+ * pero omitir el 100% si el archivo se vuelve a subir o ya existe una transacción coincidente en la cuenta.
+ *
+ * @param {Array<object>} candidateRows
+ * @param {Array<object>} [existingTransactions=[]]
+ * @param {string} [targetAccountId='']
+ * @returns {{
+ *   uniqueRows: Array<object>,
+ *   duplicateRows: Array<object>,
+ *   skippedDuplicatesCount: number
+ * }}
+ */
+export function deduplicateStatementBatchTransactions(
+  candidateRows = [],
+  existingTransactions = [],
+  targetAccountId = ''
+) {
+  const rows = Array.isArray(candidateRows) ? candidateRows : [];
+  const existing = Array.isArray(existingTransactions) ? existingTransactions : [];
+
+  // Contar ocurrencias ya existentes en el ledger por huella canónica y por (cuenta + fecha + documento + monto)
+  const existingKeyCounts = new Map();
+  const existingDocRefKeys = new Set();
+  for (const ex of existing) {
+    if (!ex || typeof ex !== 'object') continue;
+    const exAccId = String(ex.accountId || '').trim();
+    if (targetAccountId && exAccId && exAccId !== targetAccountId) continue;
+
+    const k = buildTransactionDedupKey(ex, targetAccountId);
+    existingKeyCounts.set(k, (existingKeyCounts.get(k) || 0) + 1);
+
+    const exRef = String(ex.documentNumber || ex.reference || '').replace(/\D/g, '');
+    if (exRef && exRef !== '0' && exRef.length >= 3) {
+      const exDate = normalizeSmartScanDate(ex.date || ex.fecha || '');
+      const exCents = Math.round(Math.abs(sanitizeSmartScanAmount(ex.amount ?? ex.monto ?? 0)) * 100);
+      existingDocRefKeys.add(`${targetAccountId || exAccId}|${exDate}|${exRef}|${exCents}`);
+    }
+  }
+
+  const batchKeySeenCounts = new Map();
+  const batchStrictRowFingerprints = new Set();
+  const uniqueRows = [];
+  const duplicateRows = [];
+
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    // Si el usuario eligió explícitamente crearla como nueva tras resolver un conflicto, respetarlo
+    if (row.duplicateAction === 'create_new') {
+      uniqueRows.push(row);
+      continue;
+    }
+
+    const rowKey = buildTransactionDedupKey(row, targetAccountId);
+    const seenInBatch = (batchKeySeenCounts.get(rowKey) || 0) + 1;
+    batchKeySeenCounts.set(rowKey, seenInBatch);
+
+    const rowRef = String(row.documentNumber || row.reference || '').replace(/\D/g, '');
+    const rowDate = normalizeSmartScanDate(row.fecha || row.date || '');
+    const rowCents = Math.round(Math.abs(sanitizeSmartScanAmount(row.monto ?? row.amount ?? 0)) * 100);
+    const docRefKey =
+      rowRef && rowRef !== '0' && rowRef.length >= 3
+        ? `${targetAccountId}|${rowDate}|${rowRef}|${rowCents}`
+        : '';
+
+    // 1. Duplicado exacto dentro del mismo archivo (mismo número de documento/referencia o mismo balance corrido)
+    const strictIntraFileKey =
+      docRefKey ||
+      (typeof row.balance === 'number' && Number.isFinite(row.balance)
+        ? `${rowKey}|bal:${Math.round(row.balance * 100)}`
+        : '');
+    if (strictIntraFileKey && batchStrictRowFingerprints.has(strictIntraFileKey)) {
+      duplicateRows.push({ ...row, isDuplicate: true, duplicateReason: 'intra_batch_duplicate' });
+      continue;
+    }
+    if (strictIntraFileKey) {
+      batchStrictRowFingerprints.add(strictIntraFileKey);
+    }
+
+    // 2. Duplicado contra el ledger existente por referencia/documento exacto
+    if (docRefKey && existingDocRefKeys.has(docRefKey)) {
+      duplicateRows.push({ ...row, isDuplicate: true, duplicateReason: 'existing_document_reference' });
+      continue;
+    }
+
+    // 3. Duplicado contra el ledger existente por huella canónica (controlado por número de ocurrencias)
+    const alreadyExistingCount = existingKeyCounts.get(rowKey) || 0;
+    if (seenInBatch <= alreadyExistingCount) {
+      duplicateRows.push({ ...row, isDuplicate: true, duplicateReason: 'existing_exact_match' });
+      continue;
+    }
+
+    // 4. Duplicado difuso (ej. voucher POS de imagen vs fila de estado de cuenta PDF/CSV con texto truncado)
+    if (alreadyExistingCount === 0 && seenInBatch === 1) {
+      const fuzzyCheck = detectSmartScanDuplicate(
+        {
+          fecha: rowDate,
+          comercio: row.comercio || row.concept || row.note || '',
+          monto: rowCents / 100,
+          moneda: (row.moneda || row.currency) === 'USD' ? 'USD' : 'HNL',
+        },
+        existing,
+        targetAccountId
+      );
+      if (fuzzyCheck.isDuplicate) {
+        duplicateRows.push({
+          ...row,
+          isDuplicate: true,
+          duplicateTx: fuzzyCheck.duplicateTx,
+          duplicateReason: fuzzyCheck.matchType || 'existing_fuzzy_match',
+        });
+        continue;
+      }
+    }
+
+    uniqueRows.push(row);
+  }
+
+  return {
+    uniqueRows,
+    duplicateRows,
+    skippedDuplicatesCount: duplicateRows.length,
   };
 }
 

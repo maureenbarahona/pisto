@@ -401,7 +401,7 @@
               <input
                 type="file"
                 id="smart-scan-file-input"
-                accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
+                accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.tsv,.xls,.xlsx,.txt,text/csv,text/tab-separated-values,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain"
                 class="sr-only"
               />
               <button
@@ -947,12 +947,12 @@
         <div class="field">
           <label for="tx-amount-input">Monto</label>
           <input
-            type="number"
+            type="text"
+            inputmode="decimal"
             id="tx-amount-input"
             name="amount"
-            step="0.01"
-            min="0.01"
             placeholder="0.00"
+            style="text-align: right; font-variant-numeric: tabular-nums;"
           />
         </div>
         <div class="field">
@@ -1146,11 +1146,11 @@
       <div class="form-grid-2">
         <div class="field">
           <label for="acc-initial-balance">Saldo inicial</label>
-          <input type="number" id="acc-initial-balance" name="initialBalance" step="0.01" value="0" required />
+          <input type="text" inputmode="decimal" id="acc-initial-balance" name="initialBalance" value="0.00" placeholder="0.00" style="text-align: right; font-variant-numeric: tabular-nums;" required />
         </div>
         <div class="field">
           <label for="acc-target-amount">Meta (opcional)</label>
-          <input type="number" id="acc-target-amount" name="targetAmount" step="0.01" min="0" value="0" />
+          <input type="text" inputmode="decimal" id="acc-target-amount" name="targetAmount" value="0.00" placeholder="0.00" style="text-align: right; font-variant-numeric: tabular-nums;" />
         </div>
       </div>
 
@@ -1273,7 +1273,7 @@
       <div class="form-grid-color">
         <div class="field" id="cat-budget-field">
           <label for="cat-budget-input">Presupuesto mensual (en moneda base)</label>
-          <input type="number" id="cat-budget-input" name="defaultBudget" min="0" step="10" value="150" />
+          <input type="text" inputmode="decimal" id="cat-budget-input" name="defaultBudget" value="150.00" placeholder="0.00" style="text-align: right; font-variant-numeric: tabular-nums;" />
         </div>
         <div class="field">
           <label for="cat-color-input">Color</label>
@@ -1418,7 +1418,7 @@
           <input
             type="file"
             id="smart-scan-modal-file-input"
-            accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.txt,text/csv,text/plain"
+            accept="image/png,image/jpeg,image/webp,image/*,application/pdf,.pdf,.csv,.tsv,.xls,.xlsx,.txt,text/csv,text/tab-separated-values,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain"
             class="sr-only"
           />
           <div id="smart-scan-thumbnail-container" class="smart-scan-thumbnail-container">
@@ -1599,13 +1599,13 @@
               <div class="field">
                 <label for="smart-scan-amount-input">Monto Total</label>
                 <input
-                  type="number"
+                  type="text"
+                  inputmode="decimal"
                   id="smart-scan-amount-input"
                   name="monto"
-                  step="0.01"
-                  min="0.01"
                   required
                   placeholder="0.00"
+                  style="text-align: right; font-variant-numeric: tabular-nums;"
                 />
               </div>
             </div>
